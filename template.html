@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" id="meta-theme-color" content="#fafaf8">
+  <meta name="build" content="/* INLINE:BUILD_SHA */">
+  <meta name="description" content="YuGoAI Reading Desk：每日大模型前沿聚合与开源表单（开源模型、开源数据、训练方法与算法、开源评测集）。">
+  <title>YuGoAI Reading Desk</title>
+  <script>
+    (function () {
+      var mode = 'system';
+      try {
+        var saved = localStorage.getItem('yugo.theme.v3');
+        if (saved && ['system', 'time', 'light', 'dark'].indexOf(saved) >= 0) mode = saved;
+      } catch (_) {}
+      try {
+        var dark = false;
+        if (mode === 'dark') dark = true;
+        else if (mode === 'light') dark = false;
+        else if (mode === 'time') {
+          var h = (new Date().getUTCHours() + 8) % 24;
+          var m = h * 60 + new Date().getUTCMinutes();
+          dark = m < 390 || m >= 1110;
+        } else {
+          dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        }
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        var meta = document.getElementById('meta-theme-color');
+        if (meta) meta.content = dark ? '#111317' : '#fafaf8';
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+/* INLINE:styles.css */
+  </style>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">跳到正文</a>
+
+  <div class="shell" id="shell">
+    <header class="masthead">
+      <div class="mast-top">
+        <div class="brand">
+          <span class="brand-mark" aria-label="YuGo">YuGo</span>
+          <h1 class="brand-name">YuGoAI Reading Desk</h1>
+        </div>
+        <div class="mast-meta">
+          <span id="today-label">—</span>
+          <span aria-hidden="true">·</span>
+          <span class="weather-inline" id="weather-wrap">
+            <select class="city-select" id="weather-city" aria-label="天气城市">
+              <option value="hangzhou" selected>杭州</option>
+              <option value="beijing">北京</option>
+              <option value="shanghai">上海</option>
+              <option value="shenzhen">深圳</option>
+              <option value="guangzhou">广州</option>
+              <option value="chengdu">成都</option>
+            </select>
+            <span id="weather-val"></span>
+          </span>
+          <span aria-hidden="true">·</span>
+          <button type="button" class="text-btn" id="theme-cycle" title="点击切换主题模式（随系统 / 随时间昼夜 / 浅色 / 深色）">随系统</button>
+        </div>
+      </div>
+
+      <nav class="mast-nav" aria-label="主导航">
+        <div class="primary-links" role="tablist">
+          <button type="button" class="nav-link active" role="tab" id="tab-frontier" data-view="frontier" aria-selected="true" aria-controls="view-frontier">今日前沿</button>
+          <button type="button" class="nav-link" role="tab" id="tab-ledger" data-view="ledger" aria-selected="false" aria-controls="view-ledger">开源表单</button>
+        </div>
+        <div class="nav-right">
+          <button type="button" class="text-btn" id="btn-search-toggle" aria-expanded="false" aria-controls="search-row">搜索 /</button>
+          <span id="updated-at">—</span>
+        </div>
+      </nav>
+    </header>
+
+    <div class="search-row" id="search-row" hidden>
+      <input type="search" id="search-input" placeholder="筛选模型、开源数据、训练算法、评测集、大佬观点或社区讨论…" autocomplete="off" aria-label="站内筛选">
+      <button type="button" class="text-btn" id="search-close">清空</button>
+    </div>
+
+    <main id="main">
+      <!-- ==================== 今日前沿（默认单栏流） ==================== -->
+      <section id="view-frontier" role="tabpanel" aria-labelledby="tab-frontier">
+        <aside class="brief-box" id="brief-box" aria-label="今日要点">
+          <div class="brief-head">
+            <p class="brief-label">今日要点</p>
+            <span class="brief-count" id="brief-count"></span>
+          </div>
+          <ul class="brief-list" id="brief-list"></ul>
+          <div class="brief-toggle-wrap" id="brief-toggle-wrap" hidden>
+            <button type="button" class="brief-toggle" id="brief-toggle" aria-expanded="false" aria-controls="brief-list">
+              <span id="brief-toggle-text"></span>
+              <svg class="brief-chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.5 4.25L6 7.75L9.5 4.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </aside>
+
+        <section class="hot-box" id="hot-box" aria-label="近期社区与学术热议" hidden>
+          <div class="hot-head">
+            <div class="hot-head-left">
+              <p class="brief-label">近期热议</p>
+              <span class="hot-sub" id="hot-sub"></span>
+            </div>
+            <div class="hot-nav" id="hot-nav">
+              <button type="button" class="hot-arrow" id="hot-prev" aria-label="上一组热议" disabled>‹</button>
+              <span class="hot-page-ind" id="hot-page-ind">1/1</span>
+              <button type="button" class="hot-arrow" id="hot-next" aria-label="下一组热议">›</button>
+            </div>
+          </div>
+          <div class="hot-pager" id="hot-list" tabindex="0" aria-label="近期热议分页列表，可左右滑动切换"></div>
+          <div class="hot-dots" id="hot-dots" role="tablist" aria-label="热议页码" hidden></div>
+        </section>
+
+        <div class="filter-strip">
+          <div class="topic-links" role="group" aria-label="主题筛选">
+            <button type="button" class="topic-link active" data-kind="all">全部</button>
+            <button type="button" class="topic-link" data-kind="model">模型</button>
+            <button type="button" class="topic-link" data-kind="dataset">开源数据</button>
+            <button type="button" class="topic-link" data-kind="rl">RL / 后训练</button>
+            <button type="button" class="topic-link" data-kind="pretrain">预训练与架构</button>
+            <button type="button" class="topic-link" data-kind="opinion">观点</button>
+            <button type="button" class="topic-link" data-kind="community">社区</button>
+          </div>
+          <button type="button" class="open-toggle" id="btn-open-only" aria-pressed="false">仅看开源</button>
+        </div>
+
+        <div id="stream-root"></div>
+      </section>
+
+      <!-- ==================== 开源表单（4 类子级导航参考账本） ==================== -->
+      <section id="view-ledger" role="tabpanel" aria-labelledby="tab-ledger" hidden>
+        <div class="ledger-nav-row">
+          <nav class="ledger-subnav" role="tablist" aria-label="开源表单分类">
+            <button type="button" class="subnav-link active" role="tab" id="subtab-models" data-ledger-tab="models" aria-selected="true" aria-controls="ledger-models">开源模型</button>
+            <button type="button" class="subnav-link" role="tab" id="subtab-datasets" data-ledger-tab="datasets" aria-selected="false" aria-controls="ledger-datasets">开源数据</button>
+            <button type="button" class="subnav-link" role="tab" id="subtab-methods" data-ledger-tab="methods" aria-selected="false" aria-controls="ledger-methods">训练方法与算法</button>
+            <button type="button" class="subnav-link" role="tab" id="subtab-benchmarks" data-ledger-tab="benchmarks" aria-selected="false" aria-controls="ledger-benchmarks">开源评测集</button>
+          </nav>
+          <input type="search" class="ledger-filter" id="ledger-filter" placeholder="速查模型、数据、算法或评测集…" autocomplete="off" aria-label="开源表单速查">
+        </div>
+
+        <div class="ledger-section" id="ledger-models" role="tabpanel" aria-labelledby="subtab-models">
+          <div class="ledger-head">
+            <h2>开源模型 <span class="head-count" id="models-count"></span></h2>
+            <div class="ledger-controls">
+              <div class="topic-links" role="group" aria-label="模型开源级别">
+                <button type="button" class="topic-link active" data-model-tier="all">全部</button>
+                <button type="button" class="topic-link" data-model-tier="step">步长级开源</button>
+                <button type="button" class="topic-link" data-model-tier="stage">阶段级开源</button>
+              </div>
+              <span class="muted subbar-sep" aria-hidden="true">|</span>
+              <div class="topic-links" role="group" aria-label="模型排序">
+                <button type="button" class="topic-link active" data-model-sort="benchmark">按 Benchmark</button>
+                <button type="button" class="topic-link" data-model-sort="date">按时间</button>
+                <button type="button" class="topic-link" data-model-sort="size_desc">参数 大→小</button>
+                <button type="button" class="topic-link" data-model-sort="size_asc">参数 小→大</button>
+              </div>
+            </div>
+          </div>
+          <div class="ledger-subbar">
+            <span class="subbar-label">模型规模</span>
+            <div class="topic-links" role="group" aria-label="模型参数规模">
+              <button type="button" class="topic-link active" data-model-size="all">全部规模</button>
+              <button type="button" class="topic-link" data-model-size="small">≤10B</button>
+              <button type="button" class="topic-link" data-model-size="medium">10B–50B</button>
+              <button type="button" class="topic-link" data-model-size="large">50B–200B</button>
+              <button type="button" class="topic-link" data-model-size="xlarge">&gt;200B</button>
+            </div>
+            <span class="subbar-sep" aria-hidden="true">|</span>
+            <span class="subbar-label">开源时间</span>
+            <div class="topic-links" role="group" aria-label="模型开源时间">
+              <button type="button" class="topic-link active" data-recent-target="models" data-recent-root="all">全部</button>
+              <button type="button" class="topic-link fresh-toggle" data-recent-target="models" data-recent-root="6m" id="recent-root-models">近6个月开源</button>
+            </div>
+            <div class="recent-subbar" id="recent-sub-models" role="group" aria-label="近6个月开源模型细分窗口" hidden>
+              <button type="button" class="topic-link" data-recent-target="models" data-recent-win="6m">近6个月<span class="sub-cnt" data-cnt="models-6m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="models" data-recent-win="3m">近3个月<span class="sub-cnt" data-cnt="models-3m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="models" data-recent-win="1m">近1个月<span class="sub-cnt" data-cnt="models-1m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="models" data-recent-win="15d">近半个月<span class="sub-cnt" data-cnt="models-15d"></span></button>
+            </div>
+          </div>
+          <p class="ledger-note" id="models-note">步长级开源开放稠密中间训练步权重；阶段级开源开放 Base / SFT / RL 等阶段权重。近半个月（15天）新开源随时间自然淡出，未入榜显示 —。</p>
+          <div class="table-scroll">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>模型</th>
+                  <th>机构</th>
+                  <th>开源级别</th>
+                  <th>Benchmark</th>
+                  <th>日期</th>
+                  <th>规模 / 协议</th>
+                  <th>报告与仓库</th>
+                </tr>
+              </thead>
+              <tbody id="models-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ledger-section" id="ledger-datasets" role="tabpanel" aria-labelledby="subtab-datasets" hidden>
+          <div class="ledger-head">
+            <h2>开源数据 <span class="head-count" id="datasets-count"></span></h2>
+            <div class="ledger-controls">
+              <div class="topic-links" role="group" aria-label="数据集用途">
+                <button type="button" class="topic-link active" data-ds-use="all">全部</button>
+                <button type="button" class="topic-link" data-ds-use="预训练">预训练</button>
+                <button type="button" class="topic-link" data-ds-use="RL">RL / Agent</button>
+                <button type="button" class="topic-link" data-ds-use="SFT">SFT / 推理</button>
+              </div>
+            </div>
+          </div>
+          <div class="ledger-subbar">
+            <span class="subbar-label">开源时间</span>
+            <div class="topic-links" role="group" aria-label="数据集开源时间">
+              <button type="button" class="topic-link active" data-recent-target="datasets" data-recent-root="all">全部</button>
+              <button type="button" class="topic-link fresh-toggle" data-recent-target="datasets" data-recent-root="6m" id="recent-root-datasets">近6个月开源</button>
+            </div>
+            <div class="recent-subbar" id="recent-sub-datasets" role="group" aria-label="近6个月开源数据细分窗口" hidden>
+              <button type="button" class="topic-link" data-recent-target="datasets" data-recent-win="6m">近6个月<span class="sub-cnt" data-cnt="datasets-6m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="datasets" data-recent-win="3m">近3个月<span class="sub-cnt" data-cnt="datasets-3m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="datasets" data-recent-win="1m">近1个月<span class="sub-cnt" data-cnt="datasets-1m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="datasets" data-recent-win="15d">近半个月<span class="sub-cnt" data-cnt="datasets-15d"></span></button>
+            </div>
+          </div>
+          <p class="ledger-note">覆盖大模型预训练语料、中训退火、SFT 推理轨迹与 RLVR / Agent 可验证训练环境（评测基准已独立至「开源评测集」）。</p>
+          <div class="table-scroll">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>数据集</th>
+                  <th>机构</th>
+                  <th>日期</th>
+                  <th>用途 / 规模</th>
+                  <th>协议</th>
+                  <th>链接</th>
+                </tr>
+              </thead>
+              <tbody id="datasets-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ledger-section" id="ledger-methods" role="tabpanel" aria-labelledby="subtab-methods" hidden>
+          <div class="ledger-head">
+            <h2>训练方法与算法 <span class="head-count" id="methods-count"></span></h2>
+          </div>
+          <div class="ledger-subbar stage-bar">
+            <span class="subbar-label">训练阶段</span>
+            <div class="topic-links" role="group" aria-label="训练阶段分类">
+              <button type="button" class="topic-link active" data-method-stage="all">全部阶段</button>
+              <button type="button" class="topic-link" data-method-stage="pretrain">预训练与架构</button>
+              <button type="button" class="topic-link" data-method-stage="data">数据工程与合成</button>
+              <button type="button" class="topic-link" data-method-stage="midtrain">中训与长上下文</button>
+              <button type="button" class="topic-link" data-method-stage="sft">SFT 与蒸馏</button>
+              <button type="button" class="topic-link" data-method-stage="rl">RL 与后训练</button>
+              <button type="button" class="topic-link" data-method-stage="system">训练系统与效率</button>
+            </div>
+          </div>
+          <div class="ledger-subbar">
+            <span class="subbar-label">开源时间</span>
+            <div class="topic-links" role="group" aria-label="训练方法发布时间">
+              <button type="button" class="topic-link active" data-recent-target="methods" data-recent-root="all">全部</button>
+              <button type="button" class="topic-link fresh-toggle" data-recent-target="methods" data-recent-root="6m" id="recent-root-methods">近6个月开源</button>
+            </div>
+            <div class="recent-subbar" id="recent-sub-methods" role="group" aria-label="近6个月训练方法细分窗口" hidden>
+              <button type="button" class="topic-link" data-recent-target="methods" data-recent-win="6m">近6个月<span class="sub-cnt" data-cnt="methods-6m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="methods" data-recent-win="3m">近3个月<span class="sub-cnt" data-cnt="methods-3m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="methods" data-recent-win="1m">近1个月<span class="sub-cnt" data-cnt="methods-1m"></span></button>
+              <button type="button" class="topic-link" data-recent-target="methods" data-recent-win="15d">近半个月<span class="sub-cnt" data-cnt="methods-15d"></span></button>
+            </div>
+          </div>
+          <p class="ledger-note">覆盖大模型训练全阶段方法与算法（按近 180 / 90 / 30 / 15 天自然日统计，仅收录论文、技术博客与开源框架）。</p>
+          <div class="table-scroll">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>方法与核心要点</th>
+                  <th>训练阶段</th>
+                  <th>日期</th>
+                  <th>形态 / 来源</th>
+                </tr>
+              </thead>
+              <tbody id="methods-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="ledger-section" id="ledger-benchmarks" role="tabpanel" aria-labelledby="subtab-benchmarks" hidden>
+          <div class="ledger-head">
+            <h2>开源评测集 <span class="head-count" id="benchmarks-count"></span></h2>
+            <div class="ledger-controls">
+              <div class="topic-links" role="group" aria-label="评测集排序">
+                <button type="button" class="topic-link active" data-bench-sort="likes">按关注度</button>
+                <button type="button" class="topic-link" data-bench-sort="date">按发布日期</button>
+              </div>
+            </div>
+          </div>
+          <div class="ledger-subbar stage-bar">
+            <span class="subbar-label">评测分类</span>
+            <div class="topic-links" role="group" aria-label="开源评测集子分类">
+              <button type="button" class="topic-link active" data-bench-cat="all">全部评测</button>
+              <button type="button" class="topic-link" data-bench-cat="general">通用与知识</button>
+              <button type="button" class="topic-link" data-bench-cat="math_reasoning">数学与推理</button>
+              <button type="button" class="topic-link" data-bench-cat="coding">代码与软件工程</button>
+              <button type="button" class="topic-link" data-bench-cat="agent">Agent 与工具</button>
+              <button type="button" class="topic-link" data-bench-cat="longctx_multi">长上下文与多语言</button>
+              <button type="button" class="topic-link" data-bench-cat="safety_align">安全与对齐</button>
+            </div>
+          </div>
+          <p class="ledger-note">收录主流大模型开源评测基准，实时核验 Hugging Face 协议与访问状态；防污染评测集标注「需HF确认」。</p>
+          <div class="table-scroll">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>评测集</th>
+                  <th>子分类</th>
+                  <th>机构</th>
+                  <th>日期</th>
+                  <th>规模 / 协议</th>
+                  <th>链接</th>
+                </tr>
+              </thead>
+              <tbody id="benchmarks-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>YuGoAI Reading Desk · 天气：<a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>)</span>
+      <button type="button" class="text-btn" id="btn-foot-top">顶部 ↑</button>
+    </footer>
+  </div>
+
+  <button type="button" class="back-top-btn" id="btn-back-top" aria-label="回到顶部" title="回到顶部" hidden>
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3.5M8 3.5L3.8 7.7M8 3.5L12.2 7.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+
+<!-- INLINE:DATA_JSON -->
+<!-- INLINE:app.js -->
+</body>
+</html>
