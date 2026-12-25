@@ -175,6 +175,12 @@
               <button type="button" class="topic-link active" data-recent-target="models" data-recent-root="all">全部</button>
               <button type="button" class="topic-link fresh-toggle" data-recent-target="models" data-recent-root="6m" id="recent-root-models">近6个月开源</button>
             </div>
+            <span class="subbar-sep" aria-hidden="true">|</span>
+            <span class="subbar-label">协议</span>
+            <div class="topic-links" role="group" aria-label="模型协议筛选">
+              <button type="button" class="topic-link active" data-model-access="all">全部已核验权重</button>
+              <button type="button" class="topic-link" data-model-access="open">仅开放协议</button>
+            </div>
             <div class="recent-subbar" id="recent-sub-models" role="group" aria-label="近6个月开源模型细分窗口" hidden>
               <button type="button" class="topic-link" data-recent-target="models" data-recent-win="6m">近6个月<span class="sub-cnt" data-cnt="models-6m"></span></button>
               <button type="button" class="topic-link" data-recent-target="models" data-recent-win="3m">近3个月<span class="sub-cnt" data-cnt="models-3m"></span></button>

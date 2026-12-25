@@ -59,13 +59,20 @@ CURATED_DS_MIN_REMAINING_S = 78.0
 LEDGER_MIN_REMAINING_S = 65.0
 PAPER_DS_MIN_REMAINING_S = 18.0
 BENCH_GRACE_DAYS = 7
-MAX_AUTO_MODELS_PER_ORG = 18
-MAX_AUTO_MODELS_TOTAL = 260
+MAX_AUTO_MODELS_PER_ORG = 24
+MAX_AUTO_MODELS_TOTAL = 320
+MAX_HUB_REQUESTS_PER_RUN = 130
+MAX_MODEL_LIST_HTTP = 24
+MAX_DS_LIST_HTTP = 24
+MAX_SHARED_DETAIL_HTTP = 8
+MIN_FULL_CHECKPOINT_BYTES = 100_000_000
+MIN_FULL_CHECKPOINT_PARAMS = 50_000_000
+DETAIL_EVIDENCE_VERSION = 3
 MAX_ARXIV_GAP_QUERIES = 4
 MAX_SEEDED_STEP_HTTP = 12
 MAX_CURATED_STEP_HTTP = 24
 MAX_GGUF_PARENT_FETCHES = 8
-MAX_ARENA_SEED_QUERIES = 6
+MAX_ARENA_SEED_QUERIES = 4
 MAX_LINKED_DS_FETCHES = 8
 MAX_PAPER_PDF_SCANS = 4
 MAX_PAPER_DS_VERIFY = 8
@@ -650,12 +657,101 @@ TWEET_NOISE_RE = re.compile(
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
-class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Enforces an absolute monotonic phase_deadline across EVERY HTTP redirect hop without reading slow redirect bodies."""
+def _canonical_host(url_or_host):
+    """Normalize a URL or host[:port] to canonical lowercase host, stripping default ports (:80 for http, :443 for https)."""
+    s = str(url_or_host or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        p = urlparse(s)
+        scheme = (p.scheme or "").lower()
+        hn = (p.hostname or "").lower().rstrip(".")
+        if not hn:
+            return (p.netloc or "").lower().rstrip(".")
+        try:
+            port = p.port
+        except ValueError:
+            return (p.netloc or "").lower().rstrip(".")
+        if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+            return hn
+        return f"{hn}:{port}"
+    low = s.lower()
+    if low.endswith(":443"):
+        return low[:-4].rstrip(".")
+    if low.endswith(":80"):
+        return low[:-3].rstrip(".")
+    return low.rstrip(".")
 
-    def __init__(self, phase_deadline, req_timeout):
+
+class _SubcapCtx:
+    """Thread-local active subcap stack so redirect hops also charge list/detail/arena/step subcaps atomically."""
+
+    def __init__(self, sched, budget_dict, lock=None):
+        self._sched = sched
+        self._entry = (budget_dict, lock) if isinstance(budget_dict, dict) else None
+
+    def __enter__(self):
+        if self._entry is not None:
+            stack = getattr(self._sched._tls, "subcaps", None)
+            if stack is None:
+                stack = []
+                self._sched._tls.subcaps = stack
+            stack.append(self._entry)
+        return self._sched
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._entry is not None:
+            stack = getattr(self._sched._tls, "subcaps", None)
+            if stack:
+                stack.pop()
+        return False
+
+
+class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforces an absolute monotonic phase_deadline, active subcaps, and HostScheduler cap/reserve across EVERY HTTP redirect hop without reading slow redirect bodies."""
+
+    def __init__(self, phase_deadline, req_timeout, scheduler=None, optional=False, subcaps=()):
         self._phase_deadline = float(phase_deadline)
         self._req_timeout = float(req_timeout)
+        self._scheduler = scheduler
+        self._optional = bool(optional)
+        self._subcaps = list(subcaps or ())
+        self.last_redirect_url = ""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        charged_subcaps = []
+        try:
+            # 1. Charge every active thread-local subcap (model_list / ds_list / shared_detail / gguf / arena / linked / step) BEFORE dispatch!
+            for b_dict, b_lock in self._subcaps:
+                if b_lock is not None:
+                    with b_lock:
+                        if b_dict.get("used", 0) >= b_dict.get("limit", 999):
+                            msg_s = f"Active subcap exhausted on redirect ({b_dict.get('used', 0)}/{b_dict.get('limit', 999)})"
+                            raise RateLimitPausedError(msg_s) if self._optional else TimeoutError(msg_s)
+                        b_dict["used"] = b_dict.get("used", 0) + 1
+                else:
+                    if b_dict.get("used", 0) >= b_dict.get("limit", 999):
+                        msg_s = f"Active subcap exhausted on redirect ({b_dict.get('used', 0)}/{b_dict.get('limit', 999)})"
+                        raise RateLimitPausedError(msg_s) if self._optional else TimeoutError(msg_s)
+                    b_dict["used"] = b_dict.get("used", 0) + 1
+                charged_subcaps.append((b_dict, b_lock))
+            # 2. Charge centralized HostScheduler cap/reserve/cooldown using canonical host (strips :443/:80)!
+            if self._scheduler is not None:
+                redir_host = _canonical_host(new_req.full_url)
+                self._scheduler.charge_redirect_hop(redir_host, optional=self._optional)
+        except Exception:
+            for b_dict, b_lock in charged_subcaps:
+                if b_lock is not None:
+                    with b_lock:
+                        b_dict["used"] = max(0, b_dict.get("used", 0) - 1)
+                else:
+                    b_dict["used"] = max(0, b_dict.get("used", 0) - 1)
+            raise
+        self.last_redirect_url = new_req.full_url
+        return new_req
 
     def http_error_302(self, req, fp, code, msg, headers):
         # Immediately close the redirect response so neither we nor stdlib super().http_error_302 ever blocks reading a slow/large redirect body!
@@ -705,8 +801,29 @@ class _PhaseReserveCtx:
         return False
 
 
+class _HostRequestReserveCtx:
+    """Reserve downstream request quota for a specific host inside HostScheduler."""
+
+    def __init__(self, sched, host, reserve_count):
+        self._sched = sched
+        self._host = _canonical_host(host)
+        self._reserve = max(0, int(reserve_count or 0))
+        self._prev = 0
+
+    def __enter__(self):
+        with self._sched._lock:
+            self._prev = self._sched._host_reserves.get(self._host, 0)
+            self._sched._host_reserves[self._host] = max(self._prev, self._reserve)
+        return self._sched
+
+    def __exit__(self, exc_type, exc, tb):
+        with self._sched._lock:
+            self._sched._host_reserves[self._host] = self._prev
+        return False
+
+
 class HostScheduler:
-    """Per-host concurrency + start-to-start spacing + run-scoped memoization + monotonic deadline, phase-reserve & atomic 429 cooldown guard."""
+    """Per-host concurrency + start-to-start spacing + run-scoped memoization + monotonic deadline, phase-reserve, host request cap/reserve & atomic 429 cooldown guard."""
 
     HOST_POLICIES = {
         "export.arxiv.org": (1, 3.0),
@@ -717,28 +834,59 @@ class HostScheduler:
         "datasets-server.huggingface.co": (6, 0.06),
         "github.com": (4, 0.10),
     }
+    HOST_RUN_CAPS = {
+        "huggingface.co": MAX_HUB_REQUESTS_PER_RUN,
+    }
 
     def __init__(self, deadline_s=FETCH_DEADLINE_S):
         self._lock = threading.Lock()
+        self._tls = threading.local()
         self._sems = {}
         self._spacing_locks = {}
         self._last_start = {}
         self._memo = {}
         self._phase_reserve = 0.0
+        self._host_reserves = {}
         self._host_429_until = {}
         self.deadline = time.monotonic() + float(deadline_s)
         self.host_stats = {}
+
+    def active_subcap(self, budget_dict, lock=None):
+        return _SubcapCtx(self, budget_dict, lock=lock)
 
     def reset_deadline(self, deadline_s=FETCH_DEADLINE_S):
         with self._lock:
             self.deadline = time.monotonic() + float(deadline_s)
             self._phase_reserve = 0.0
+            self._host_reserves.clear()
             self._host_429_until.clear()
             self._memo.clear()
             self.host_stats.clear()
 
     def phase_reserve(self, reserve_s):
         return _PhaseReserveCtx(self, reserve_s)
+
+    def host_request_reserve(self, host, reserve_count):
+        return _HostRequestReserveCtx(self, host, reserve_count)
+
+    def _host_budget_exhausted_locked(self, host):
+        cap = self.HOST_RUN_CAPS.get(host)
+        if cap is None:
+            return False, 0, 0, 0
+        used = int((self.host_stats.get(host) or {}).get("requests", 0))
+        res = int(self._host_reserves.get(host, 0))
+        eff_cap = max(0, int(cap) - res)
+        return used >= eff_cap, used, eff_cap, res
+
+    def host_requests_remaining(self, host):
+        h = _canonical_host(host)
+        with self._lock:
+            cap = self.HOST_RUN_CAPS.get(h)
+            if cap is None:
+                return 999999
+            used = int((self.host_stats.get(h) or {}).get("requests", 0))
+            res = int(self._host_reserves.get(h, 0))
+            return max(0, int(cap) - res - used)
 
     def remaining(self):
         return max(0.0, self.deadline - time.monotonic())
@@ -753,11 +901,11 @@ class HostScheduler:
 
     def is_rate_limited(self, host):
         with self._lock:
-            return self._is_rate_limited_locked(str(host or "").lower())
+            return self._is_rate_limited_locked(_canonical_host(host))
 
     def record_rate_limit(self, host, retry_after=None):
         """Monotonically extend host 429 cooldown under _lock and always record in host_stats."""
-        h = str(host or "").lower()
+        h = _canonical_host(host)
         try:
             ra_s = float(retry_after) if retry_after is not None and str(retry_after).strip() != "" else 0.0
         except (ValueError, TypeError):
@@ -779,8 +927,22 @@ class HostScheduler:
                 self._sems[host] = threading.Semaphore(conc)
                 self._spacing_locks[host] = threading.Lock()
                 self._last_start[host] = 0.0
-                self.host_stats[host] = {"requests": 0, "errors": 0, "rateLimited": 0}
+                self.host_stats.setdefault(host, {"requests": 0, "errors": 0, "rateLimited": 0})
             return self._sems[host], self._spacing_locks[host], self.HOST_POLICIES.get(host, (8, 0.0))[1]
+
+    def charge_redirect_hop(self, host, optional=False):
+        """Atomically enforce 429 cooldown + host cap/reserve and charge an HTTP redirect hop BEFORE dispatch."""
+        h = _canonical_host(host)
+        with self._lock:
+            if optional and self._is_rate_limited_locked(h):
+                raise RateLimitPausedError(f"Optional redirect skipped during 429 cooldown for {h}")
+            cap_hit, used_n, eff_cap, res_n = self._host_budget_exhausted_locked(h)
+            if cap_hit:
+                msg = f"Host request cap/reserve reached on redirect for {h} ({used_n}/{eff_cap}, reserve={res_n})"
+                raise RateLimitPausedError(msg) if optional else TimeoutError(msg)
+            if h not in self.host_stats:
+                self.host_stats[h] = {"requests": 0, "errors": 0, "rateLimited": 0}
+            self.host_stats[h]["requests"] += 1
 
     def fetch(self, url, timeout=14, use_memo=True, min_remaining=0.0, optional=False, max_bytes=None):
         memo_key = url if max_bytes is None else f"{url}#max={int(max_bytes)}"
@@ -788,19 +950,25 @@ class HostScheduler:
             with self._lock:
                 if memo_key in self._memo:
                     return self._memo[memo_key]
-        host = urlparse(url).netloc.lower()
-        # Check 1 (pre-semaphore): fail fast for optional calls during active 429 cooldown
-        if optional:
-            with self._lock:
-                if self._is_rate_limited_locked(host):
-                    raise RateLimitPausedError(f"Optional fetch skipped during 429 cooldown for {host}")
+        host = _canonical_host(url)
+        # Check 1 (pre-semaphore): fail fast for 429 cooldown or centralized host request cap/reserve
+        with self._lock:
+            if optional and self._is_rate_limited_locked(host):
+                raise RateLimitPausedError(f"Optional fetch skipped during 429 cooldown for {host}")
+            cap_hit, used_n, eff_cap, res_n = self._host_budget_exhausted_locked(host)
+            if cap_hit:
+                msg = f"Host request cap/reserve reached for {host} ({used_n}/{eff_cap}, reserve={res_n})"
+                raise RateLimitPausedError(msg) if optional else TimeoutError(msg)
         sem, sp_lock, min_iv = self._get_host_controls(host)
         with sem:
-            # Check 2 (post-semaphore): recheck cooldown after waiting on semaphore
-            if optional:
-                with self._lock:
-                    if self._is_rate_limited_locked(host):
-                        raise RateLimitPausedError(f"Optional fetch skipped post-semaphore during 429 cooldown for {host}")
+            # Check 2 (post-semaphore): recheck cooldown and host request cap/reserve
+            with self._lock:
+                if optional and self._is_rate_limited_locked(host):
+                    raise RateLimitPausedError(f"Optional fetch skipped post-semaphore during 429 cooldown for {host}")
+                cap_hit, used_n, eff_cap, res_n = self._host_budget_exhausted_locked(host)
+                if cap_hit:
+                    msg = f"Host request cap/reserve reached post-semaphore for {host} ({used_n}/{eff_cap}, reserve={res_n})"
+                    raise RateLimitPausedError(msg) if optional else TimeoutError(msg)
             last_exc = None
             max_tries = 1 if optional else (2 if host in ("export.arxiv.org", "news.google.com") else 1)
             for attempt in range(max_tries):
@@ -818,6 +986,10 @@ class HostScheduler:
                 with self._lock:
                     if optional and self._is_rate_limited_locked(host):
                         raise RateLimitPausedError(f"Optional fetch skipped at admission during 429 cooldown for {host}")
+                    cap_hit, used_n, eff_cap, res_n = self._host_budget_exhausted_locked(host)
+                    if cap_hit:
+                        msg = f"Host request cap/reserve reached at dispatch for {host} ({used_n}/{eff_cap}, reserve={res_n})"
+                        raise RateLimitPausedError(msg) if optional else TimeoutError(msg)
                     eff_res = max(float(min_remaining or 0.0), self._phase_reserve)
                     phase_deadline = self.deadline - eff_res
                     phase_rem = phase_deadline - time.monotonic()
@@ -826,10 +998,15 @@ class HostScheduler:
                     # Split tight phase budget across connect + body read so elapsed wall time stays <= phase_rem
                     connect_timeout = min(float(timeout), max(0.25, phase_rem * 0.5))
                     self.host_stats[host]["requests"] += 1
+                redir_handler = None
                 try:
                     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
                     if urllib.request.urlopen is _ORIG_URLOPEN:
-                        opener = urllib.request.build_opener(_DeadlineRedirectHandler(phase_deadline, connect_timeout))
+                        subcaps = tuple(getattr(self._tls, "subcaps", ()) or ())
+                        redir_handler = _DeadlineRedirectHandler(
+                            phase_deadline, connect_timeout, scheduler=self, optional=optional, subcaps=subcaps,
+                        )
+                        opener = urllib.request.build_opener(redir_handler)
                         resp_ctx = opener.open(req, timeout=connect_timeout)
                     else:
                         resp_ctx = urllib.request.urlopen(req, timeout=connect_timeout)
@@ -924,12 +1101,15 @@ class HostScheduler:
                 except urllib.error.HTTPError as exc:
                     last_exc = exc
                     ra = exc.headers.get("Retry-After") if exc.headers else None
+                    err_url = getattr(exc, "url", None) or (redir_handler.last_redirect_url if redir_handler is not None else "") or url
+                    err_host = _canonical_host(err_url) or host
                     if exc.code == 429:
-                        self.record_rate_limit(host, ra)
-                    if exc.code in (429, 503) and attempt + 1 < max_tries:
+                        self.record_rate_limit(err_host, ra)
+                    if exc.code in (429, 503) and attempt + 1 < max_tries and err_host == host:
                         if exc.code == 503:
                             with self._lock:
-                                self.host_stats[host]["rateLimited"] += 1
+                                self.host_stats.setdefault(err_host, {"requests": 0, "errors": 0, "rateLimited": 0})
+                                self.host_stats[err_host]["rateLimited"] += 1
                         try:
                             backoff = min(8.0, max(min_iv, float(ra))) if ra else max(min_iv, 3.5)
                         except ValueError:
@@ -938,7 +1118,8 @@ class HostScheduler:
                             time.sleep(backoff)
                             continue
                     with self._lock:
-                        self.host_stats[host]["errors"] += 1
+                        self.host_stats.setdefault(err_host, {"requests": 0, "errors": 0, "rateLimited": 0})
+                        self.host_stats[err_host]["errors"] += 1
                     raise
                 except Exception as exc:
                     last_exc = exc
@@ -1397,8 +1578,9 @@ def _is_valid_finite_size(val, min_bytes=MIN_WEIGHT_SHARD_BYTES):
 
 
 def is_real_weight_filename(filename):
-    base = str(filename or "").strip().rsplit("/", 1)[-1].lower()
-    if not base or NON_WEIGHT_FILE_RE.search(base):
+    raw = str(filename or "").strip()
+    base = raw.rsplit("/", 1)[-1].lower()
+    if not base or NON_WEIGHT_FILE_RE.search(base) or DISQUALIFYING_MODEL_FILE_RE.search(raw):
         return False
     return base.endswith(".safetensors") or bool(WEIGHT_BIN_FILE_RE.match(base))
 
@@ -1439,6 +1621,94 @@ def has_verified_weight_evidence(info):
             # Strict numeric finite size >= 1 MB (rejects missing size, 0-byte, and string sizes!)
             if _is_valid_finite_size(s.get("size"), MIN_WEIGHT_SHARD_BYTES):
                 return True
+    return False
+
+
+DISQUALIFYING_MODEL_FILE_RE = re.compile(
+    r"(?:^|/)(?:adapter_config\.json|lora_config\.json|peft_config\.json|adapter_model\.[^/]+|mergekit_config\.ya?ml|"
+    r"quantize_config\.json|quant_config\.json|[^/]*\.gguf|"
+    r"(?:[^/]*[-_.])?(?:lora|adapter|awq|gptq|exl2|quant|quantized|bnb)(?:[-_.][^/]*)?\.(?:safetensors|bin|pt|pth))$",
+    re.I,
+)
+
+
+def _is_valid_siblings_manifest(siblings):
+    """Return True ONLY when siblings is a non-empty list of well-formed file dicts with non-empty string filenames."""
+    if not isinstance(siblings, list) or not siblings:
+        return False
+    for s in siblings:
+        if not isinstance(s, dict):
+            return False
+        fn = s.get("rfilename") if s.get("rfilename") is not None else s.get("path")
+        if not isinstance(fn, str) or not fn.strip():
+            return False
+    return True
+
+
+def inspect_model_manifest(info):
+    """Inspect complete HF siblings & cardData.base_model_relation before compacting.
+    Returns (has_disqualifying_file: bool, base_model_relations: list[str])."""
+    has_disq = bool(info.get("hasDisqualifyingFile")) if isinstance(info, dict) else False
+    rels = []
+    if isinstance(info, dict):
+        if isinstance(info.get("baseModelRelation"), list):
+            for x in info["baseModelRelation"]:
+                if isinstance(x, str) and x.strip():
+                    rels.append(x.strip().lower())
+        card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
+        bmr = card.get("base_model_relation")
+        if isinstance(bmr, str) and bmr.strip():
+            rels.append(bmr.strip().lower())
+        elif isinstance(bmr, list):
+            for x in bmr:
+                if isinstance(x, str) and x.strip():
+                    rels.append(x.strip().lower())
+        siblings = info.get("siblings")
+        if isinstance(siblings, list):
+            for s in siblings:
+                if isinstance(s, dict):
+                    fn = s.get("rfilename") if s.get("rfilename") is not None else s.get("path")
+                    fn_s = fn.strip() if isinstance(fn, str) else ""
+                elif isinstance(s, str):
+                    fn_s = s.strip()
+                else:
+                    continue
+                if fn_s and DISQUALIFYING_MODEL_FILE_RE.search(fn_s):
+                    has_disq = True
+                    break
+    return has_disq, sorted(set(rels))
+
+
+def has_full_checkpoint_weight_evidence(info):
+    """Require full LLM checkpoint weight floor (>= 100 MB total verified weight bytes OR >= 50M verified params).
+    Prevents small 2 MB placeholder safetensors from bypassing admission while admitting real >= 100M models and 2.97 GB .bin repos."""
+    if not has_verified_weight_evidence(info):
+        return False
+    st = info.get("safetensors")
+    if isinstance(st, dict) and st:
+        total = st.get("total")
+        tfs = st.get("totalFileSize")
+        if _is_valid_finite_size(total, MIN_FULL_CHECKPOINT_PARAMS) or _is_valid_finite_size(tfs, MIN_FULL_CHECKPOINT_BYTES):
+            return True
+        params = st.get("parameters")
+        if isinstance(params, dict):
+            psum = sum(
+                v for v in params.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+            )
+            if psum >= MIN_FULL_CHECKPOINT_PARAMS:
+                return True
+    siblings = info.get("siblings")
+    if isinstance(siblings, list):
+        total_bytes = 0.0
+        for s in siblings:
+            if not isinstance(s, dict):
+                continue
+            fn = str(s.get("rfilename") or s.get("path") or "").strip()
+            if is_real_weight_filename(fn) and _is_valid_finite_size(s.get("size"), MIN_WEIGHT_SHARD_BYTES):
+                total_bytes += float(s["size"])
+        if total_bytes >= MIN_FULL_CHECKPOINT_BYTES:
+            return True
     return False
 
 
@@ -1724,7 +1994,13 @@ def enrich_model(spec, arena_rows, step_cache=None, step_budget=None, now_ts=Non
     definitive_http_reject = False
     try:
         info = fetch_json(f"https://huggingface.co/api/models/{mid}?blobs=true", timeout=10, min_remaining=MODELS_MIN_REMAINING_S)
-        hf_exists = bool(isinstance(info, dict) and info.get("id"))
+        if isinstance(info, dict) and info.get("id"):
+            if str(info.get("id") or "").strip().lower() == str(mid).strip().lower():
+                hf_exists = True
+            else:
+                info = {}
+                hf_exists = False
+                definitive_http_reject = True
     except urllib.error.HTTPError as exc:
         info = {}
         definitive_http_reject = exc.code in (401, 403, 404, 410)
@@ -1757,22 +2033,24 @@ def enrich_model(spec, arena_rows, step_cache=None, step_budget=None, now_ts=Non
             checkpoint_url = ""
             stages = _strip_step_stage_annotations(stages)
 
-    disp_lic, lic_verified = extract_verified_license(info)
-    is_gated_or_private = bool(info.get("private") or info.get("gated"))
-    if lic_verified:
+    disp_lic, m_access, lic_verified, research_ow = classify_model_license_access(info)
+    is_private = bool(info.get("private") or info.get("disabled"))
+    if lic_verified or research_ow:
         lic = disp_lic
-    elif is_gated_or_private:
+    elif info.get("gated") or is_private:
         lic = "需申请授权"
     else:
         # Never fabricate OSI licenses from hand-written licenseFallback when HF reports license:other or missing!
         card_lic_name = str((info.get("cardData") or {}).get("license_name") or "").strip()
         raw_tags = [t.strip().split(":", 1)[1].strip() for t in (info.get("tags") or []) if isinstance(t, str) and t.strip().lower().startswith("license:") and t.strip().lower() != "license:other"]
         lic = raw_tags[0] if raw_tags else (card_lic_name if card_lic_name and card_lic_name.lower() != "other" else "未核验")
-    public_verified = bool(hf_exists and not is_gated_or_private)
-    weight_verified = has_verified_weight_evidence(info)
+    public_verified = bool(hf_exists and not is_private and (lic_verified or research_ow))
+    weight_verified = has_full_checkpoint_weight_evidence(info)
+    has_disq_file, bm_rels = inspect_model_manifest(info)
+    bad_rel = any(r in ("merge", "quantized", "adapter") for r in bm_rels)
     # Unified provenance check shared identically with auto-discovery (normalized tags + cardData.base_model, zero bypasses!)
-    provenance_verified = bool(public_verified and not _has_hard_rejected_tag(info) and not _has_cross_org_base_model(info, org))
-    all_ok = bool(public_verified and lic_verified and weight_verified and provenance_verified)
+    provenance_verified = bool(public_verified and not _has_hard_rejected_tag(info) and not has_disq_file and not bad_rel and not _has_cross_org_base_model(info, org))
+    all_ok = bool(public_verified and (lic_verified or research_ow) and weight_verified and provenance_verified)
     definitive_reject = bool(definitive_http_reject or (hf_exists and not all_ok))
 
     param_b = extract_param_b(info, spec.get("params", ""), mid)
@@ -1808,7 +2086,9 @@ def enrich_model(spec, arena_rows, step_cache=None, step_budget=None, now_ts=Non
         "stages": stages,
         "releaseDate": created or modified or "2026-01-01",
         "license": lic,
+        "access": m_access if (lic_verified or research_ow) else "rejected",
         "licenseVerified": bool(public_verified and lic_verified),
+        "researchOpenWeight": bool(public_verified and research_ow),
         "weightVerified": bool(weight_verified),
         "provenanceVerified": bool(provenance_verified),
         "definitiveReject": bool(definitive_reject),
@@ -1834,6 +2114,140 @@ QUALIFYING_LICENSES = {
     "cc-by-4.0", "cc-by-sa-4.0", "cc0-1.0", "odc-by", "mpl-2.0",
     "lgpl-3.0", "gpl-3.0", "openmdw-1.1", "cdla-permissive-2.0", "isc",
 }
+
+ALLOWED_OPEN_LICENSES_LOWER = {
+    ("apache 2.0" if x == "apache-2.0" else ("mit" if x == "mit" else x))
+    for x in QUALIFYING_LICENSES
+}
+
+RESEARCH_OPEN_WEIGHT_ORGS = {
+    "facebook", "meta-llama", "google", "amd", "apple", "nvidia",
+    "mistralai", "CohereLabs", "ai21labs", "LGAI-EXAONE", "microsoft",
+}
+
+RECOGNIZED_RESEARCH_LICENSES = {
+    "fair-noncommercial-research-license": "FAIR 非商用研究",
+    "llama3": "Llama 协议",
+    "llama3.1": "Llama 协议",
+    "llama3.2": "Llama 协议",
+    "llama3.3": "Llama 协议",
+    "llama4": "Llama 协议",
+    "gemma": "Gemma 协议",
+    "nvidia-open-model-license": "NVIDIA 开放模型协议",
+    "mistral-research": "Mistral 研究协议",
+    "mrl": "Mistral 研究协议",
+    "cc-by-nc-4.0": "CC BY-NC 4.0",
+    "cc-by-nc-sa-4.0": "CC BY-NC 4.0",
+}
+
+RECOGNIZED_OTHER_LICENSE_NAMES = {
+    "amd-instella": "AMD 研究协议",
+    "instella": "AMD 研究协议",
+    "fair-research": "FAIR 非商用研究",
+    "fair-noncommercial-research-license": "FAIR 非商用研究",
+}
+
+ALLOWED_RESEARCH_LICENSES = set(RECOGNIZED_RESEARCH_LICENSES.values()) | set(RECOGNIZED_OTHER_LICENSE_NAMES.values())
+ALLOWED_GATED_LICENSES_LOWER = {
+    f"{lbl} · 需申请".lower()
+    for lbl in (ALLOWED_OPEN_LICENSES_LOWER | {x.lower() for x in ALLOWED_RESEARCH_LICENSES})
+}
+
+
+def classify_model_license_access(info):
+    """Unified single-source model license & access classifier (v3.6-r4).
+    Always derives canonical org from verified info['id'] and separates license from gating.
+    Returns (display_license, access_state, is_permissive_open, is_recognized_research):
+      - ('Apache 2.0', 'open', True, False) for non-gated permissive open licenses
+      - ('Apache 2.0 · 需申请', 'gated', False, True) for gated permissive models from RESEARCH_OPEN_WEIGHT_ORGS
+      - ('FAIR 非商用研究 · 需申请', 'gated', False, True) / ('Gemma 协议', 'research', False, True) for recognized first-party lab research licenses
+      - ('', 'rejected', False, False) for missing, malformed, conflicting, bare license:other, or non-allowlisted restricted repos."""
+    if not isinstance(info, dict) or not info.get("id") or "/" not in str(info.get("id")):
+        return "", "rejected", False, False
+    if info.get("private") or info.get("disabled"):
+        return "", "rejected", False, False
+
+    mid = str(info["id"]).strip()
+    canonical_org = mid.split("/", 1)[0]
+    gated = bool(info.get("gated"))
+    tags = info.get("tags") if isinstance(info.get("tags"), list) else []
+    tag_lics = []
+    for t in tags:
+        if not isinstance(t, str):
+            continue
+        t_clean = t.strip()
+        if t_clean.lower().startswith("license:"):
+            tag_lics.append(t_clean.split(":", 1)[1].strip())
+    if not tag_lics:
+        return "", "rejected", False, False
+
+    card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
+    card_lics, cd_bad = _parse_card_license_field(card.get("license"))
+    card_lic_names, ln_bad = _parse_card_license_field(card.get("license_name"))
+    if cd_bad or ln_bad:
+        return "", "rejected", False, False
+
+    all_raw = tag_lics + card_lics + card_lic_names
+    all_low = [v.lower() for v in all_raw]
+    tag_lows = [v.lower() for v in tag_lics]
+    card_lows = [v.lower() for v in card_lics]
+    ln_lows = [v.lower() for v in card_lic_names]
+    tag_set = set(tag_lows)
+
+    # Case 1: Strict permissive open license (EVERY declared value in QUALIFYING_LICENSES AND mutually consistent!)
+    if all(v in QUALIFYING_LICENSES for v in all_low):
+        if len(tag_set) != 1:
+            return "", "rejected", False, False
+        if card_lows and set(card_lows) != tag_set:
+            return "", "rejected", False, False
+        if ln_lows and set(ln_lows) != tag_set:
+            return "", "rejected", False, False
+        first_disp = all_raw[0]
+        f_low = first_disp.lower()
+        display = "Apache 2.0" if f_low == "apache-2.0" else ("MIT" if f_low == "mit" else first_disp)
+        if not gated:
+            return display, "open", True, False
+        if canonical_org in RESEARCH_OPEN_WEIGHT_ORGS and not _has_cross_org_base_model(info, canonical_org):
+            return f"{display} · 需申请", "gated", False, True
+        return "", "rejected", False, False
+
+    # Case 2: Recognized first-party major-lab research/community license (NO bare license:other!)
+    if canonical_org not in RESEARCH_OPEN_WEIGHT_ORGS or _has_cross_org_base_model(info, canonical_org):
+        return "", "rejected", False, False
+
+    primary_vals = tag_lows + card_lows
+    has_other = any(v == "other" for v in primary_vals)
+    resolved_labels = set()
+    if has_other:
+        # When 'other' is declared, ALL primary declarations must be 'other', and cardData.license_name
+        # MUST be non-empty, single-valued (exact normalized identity agreement!), and strictly within RECOGNIZED_OTHER_LICENSE_NAMES!
+        if any(v != "other" for v in primary_vals) or not ln_lows or len(set(ln_lows)) != 1:
+            return "", "rejected", False, False
+        for ln in ln_lows:
+            if ln in RECOGNIZED_OTHER_LICENSE_NAMES:
+                resolved_labels.add(RECOGNIZED_OTHER_LICENSE_NAMES[ln])
+            else:
+                return "", "rejected", False, False
+    else:
+        # Check exact license identity agreement BEFORE mapping to Chinese display labels!
+        # Rejects e.g. llama3.1 vs llama3.2 and cc-by-nc-4.0 vs cc-by-nc-sa-4.0!
+        if len(tag_set) != 1:
+            return "", "rejected", False, False
+        if card_lows and set(card_lows) != tag_set:
+            return "", "rejected", False, False
+        if ln_lows and set(ln_lows) != tag_set:
+            return "", "rejected", False, False
+        for v in primary_vals:
+            if v in RECOGNIZED_RESEARCH_LICENSES:
+                resolved_labels.add(RECOGNIZED_RESEARCH_LICENSES[v])
+            else:
+                return "", "rejected", False, False
+    if len(resolved_labels) != 1:
+        return "", "rejected", False, False
+    label = next(iter(resolved_labels))
+    if gated:
+        return f"{label} · 需申请", "gated", False, True
+    return label, "research", False, True
 
 
 def _parse_card_license_field(val):
@@ -1898,6 +2312,8 @@ def extract_verified_license(info):
             return ("" if f_low in ("other", "unknown") else display), False
 
     tag_set = {x.lower() for x in tag_lics}
+    if len(tag_set) != 1:
+        return display, False
     if card_lics and {x.lower() for x in card_lics} != tag_set:
         return display, False
     if card_lic_names and {x.lower() for x in card_lic_names} != tag_set:
@@ -1924,21 +2340,87 @@ TRACKED_MODEL_ORGS = (
     "meituan-longcat", "thinkingmachines", "PrimeIntellect", "HuggingFaceTB",
     "HuggingFaceH4", "HuggingFaceSwarms", "openai",
     "swiss-ai", "marin-community", "EleutherAI", "NousResearch", "ibm-granite",
-    "LiquidAI", "meta-llama", "CohereLabs", "BAAI", "common-pile", "yulan-team",
-    "microsoft", "tiiuae", "LGAI-EXAONE", "01-ai", "Arcee-AI",
-    "Aleph-Alpha", "InternScience", "Kwaipilot", "RedNote-Hilab", "Skywork",
-    "SenseTime", "Shanghai_AI_Laboratory", "Alibaba-NLP", "ServiceNow-AI",
+    "LiquidAI", "meta-llama", "facebook", "amd", "apple", "CohereLabs", "BAAI",
+    "common-pile", "yulan-team", "microsoft", "tiiuae", "LGAI-EXAONE", "01-ai",
+    "Arcee-AI", "Aleph-Alpha", "InternScience", "Kwaipilot", "RedNote-Hilab",
+    "Skywork", "SenseTime", "Shanghai_AI_Laboratory", "Alibaba-NLP", "ServiceNow-AI",
     "Snowflake", "Zyphra", "RekaAI", "ai21labs", "PleIAs", "EssentialAI", "THUDM",
     "domyn", "reflection", "trillionlabs", "ai-sage", "OpenLLM-France",
-    "OpenCoder-LLM", "SakanaAI", "sarvamai",
+    "OpenCoder-LLM", "SakanaAI", "sarvamai", "taobao-mnn", "BytedTsinghua-SIA",
+    "WeiboAI", "open-r1", "PRIME-RL", "hkust-nlp", "TIGER-Lab",
+)
+
+# Multi-modality-heavy labs that receive a dedicated cached text-generation lane alongside unfiltered likes
+MULTIMODAL_HEAVY_ORGS = (
+    "microsoft", "nvidia", "google", "facebook", "openbmb", "Qwen",
+    "allenai", "apple", "amd", "tencent", "ByteDance-Seed", "ibm-granite", "BAAI",
 )
 
 # Explicit allowlist of vetted research labs permitted cross-org open RL/post-training fine-tunes
-# (NEVER waives merges, quantizations, adapters, empty repos, or unverified licenses!)
+# (NEVER waives merges, quantizations, adapters, empty repos, missing v2 manifest evidence, or unverified parent licenses!)
 TRUSTED_POSTTRAIN_ORGS = {
     "PrimeIntellect", "allenai", "agentica-org", "open-thoughts",
-    "simplescaling", "HuggingFaceH4", "NousResearch",
+    "simplescaling", "HuggingFaceH4", "HuggingFaceTB", "NousResearch",
+    "nvidia", "BytedTsinghua-SIA", "WeiboAI", "open-r1", "PRIME-RL",
+    "Skywork", "hkust-nlp", "TIGER-Lab", "ServiceNow-AI",
 }
+
+# Exact canonical IDs of audited non-gated permissive base models (NO org prefixes! Explicitly excludes Qwen/Qwen2.5-3B-Instruct, Gemma, Llama, MobileLLM)
+REVIEWED_PERMISSIVE_PARENT_IDS = {
+    "huggingfacetb/smollm3-3b-base",
+    "deepseek-ai/deepseek-r1-distill-qwen-1.5b",
+    "deepseek-ai/deepseek-r1-distill-qwen-7b",
+    "deepseek-ai/deepseek-r1-distill-qwen-14b",
+    "deepseek-ai/deepseek-r1-distill-qwen-32b",
+    "qwen/qwen2.5-math-1.5b",
+    "qwen/qwen2.5-math-7b",
+    "qwen/qwen2.5-7b",
+    "qwen/qwen2.5-7b-instruct",
+    "qwen/qwen2.5-14b",
+    "qwen/qwen2.5-32b",
+    "qwen/qwen3-0.6b",
+    "qwen/qwen3-1.7b",
+    "qwen/qwen3-4b",
+    "qwen/qwen3-8b",
+    "qwen/qwen3-14b",
+    "qwen/qwen3-32b",
+    "allenai/olmo-2-0425-1b",
+    "allenai/olmo-2-1124-7b",
+    "allenai/olmo-2-1124-13b",
+    "openbmb/minicpm5-2b-base",
+    "microsoft/phi-4-mini-instruct",
+}
+
+# Reviewed exact (repo_id_lower -> expected_parent_lower) research post-training milestones
+REVIEWED_POSTTRAIN_RELEASES = {
+    "bytedtsinghua-sia/open-mopd-smollm3-3b-final": "huggingfacetb/smollm3-3b-base",
+    "bytedtsinghua-sia/open-mopd-smollm3-3b-mixsft": "huggingfacetb/smollm3-3b-base",
+    "agentica-org/deepscaler-1.5b-preview": "deepseek-ai/deepseek-r1-distill-qwen-1.5b",
+    "weiboai/vibethinker-1.5b": "qwen/qwen2.5-math-1.5b",
+    "nvidia/openmath-nemotron-1.5b": "qwen/qwen2.5-math-1.5b",
+}
+
+
+def has_verified_permissive_parents(m, parent_lookup=None):
+    """Affirmatively verify EVERY declared base_model has verified permissive non-gated license metadata
+    or matches an audited exact ID in REVIEWED_PERMISSIVE_PARENT_IDS. Never trusts org prefixes."""
+    bases = _extract_declared_base_models(m)
+    if not bases:
+        return True
+    lookup = parent_lookup if isinstance(parent_lookup, dict) else {}
+    for b in bases:
+        b_low = b.strip().lower()
+        if not b_low or "/" not in b_low:
+            return False
+        if b_low in REVIEWED_PERMISSIVE_PARENT_IDS:
+            continue
+        p_info = lookup.get(b_low)
+        if isinstance(p_info, dict):
+            _, p_open = extract_verified_license(p_info)
+            if p_open:
+                continue
+        return False
+    return True
 
 COMPANION_EXCLUDE_RE = re.compile(r"\bteacher[-_]", re.I)
 
@@ -2028,11 +2510,13 @@ def admit_discovered_model(
     recent_cutoff, year_cutoff="2026-01-01", min_cutoff="2025-01-01",
     max_per_org=MAX_AUTO_MODELS_PER_ORG, verified_step=False,
     companion_of_verified_step=False, arena_matched=False, check_org_cap=True,
+    parent_lookup=None, paper_confirmed=False,
 ):
-    """Strict layered admission check for auto-discovered models.
-    Order: (1) Tier-0 Hard rejects (NEVER waived by likes, downloads, stepBranches, or Arena)
-           -> (2) Derivative provenance (tags AND cardData.base_model)
-           -> (3) Multi-signal thresholds & optional org diversity cap."""
+    """Strict layered admission check for auto-discovered models (v3.6-r4).
+    Order: (1) Tier-0 Hard rejects (NEVER waived by likes, downloads, org, stepBranches, or Arena)
+           -> (2) Unified license & access classification (open vs recognized first-party research/gated)
+           -> (3) Cross-org provenance (v2 manifest evidence + exact verified permissive parents)
+           -> (4) Multi-signal thresholds & optional org diversity cap."""
     mid = m.get("id", "")
     if not mid or mid.lower() in seen_lower or "/" not in mid:
         return False, "duplicate_or_bad_id"
@@ -2044,16 +2528,50 @@ def admit_discovered_model(
         return False, "excluded_name"
     if _has_hard_rejected_tag(m):
         return False, "hard_rejected_tag"
-    _, is_open = extract_verified_license(m)
-    if not is_open:
+    has_disq_file, bm_rels = inspect_model_manifest(m)
+    if any(r in ("merge", "quantized", "adapter") for r in bm_rels):
+        return False, "hard_rejected_tag"
+    # Unified license & access classification (separates license from gating; canonical org derived from mid)
+    _, access_state, is_open, is_research = classify_model_license_access(m)
+    if not (is_open or is_research):
         return False, "unverified_license"
-    # Require real upstream non-zero weight evidence (never accept empty/0-byte/sizeless placeholder repos)
-    if not has_verified_weight_evidence(m) or extract_param_b(m, "", mid) is None:
+    # Require full-checkpoint weight evidence (>= 100 MB or >= 50M params; rejects 2 MB fakes, empty, 0-byte, sizeless repos)
+    if not has_full_checkpoint_weight_evidence(m) or extract_param_b(m, "", mid) is None:
         return False, "missing_weight_evidence"
+    if has_disq_file:
+        return False, "disqualifying_file"
 
-    # 2. Universal derivative provenance check across BOTH tags and cardData.base_model (spec §2.2: zero bypasses!)
-    if _has_cross_org_base_model(m, org):
-        return False, "third_party_finetune"
+    # 2. Cross-org derivative provenance check across BOTH tags and cardData.base_model
+    is_cross_org = _has_cross_org_base_model(m, org)
+    mid_low = mid.lower()
+    is_reviewed_release = mid_low in REVIEWED_POSTTRAIN_RELEASES
+    if is_cross_org:
+        # Cross-org models MUST be strict non-gated open licenses, MUST belong to a vetted route,
+        # MUST carry v2 authoritative manifest evidence (never list-only rows!),
+        # AND EVERY declared parent MUST be affirmatively verified permissive!
+        if not is_open:
+            return False, "third_party_finetune"
+        if not (is_reviewed_release or org in trusted_posttrain_orgs or paper_confirmed):
+            return False, "third_party_finetune"
+        if not (m.get("_authoritative") and int(m.get("evidenceVersion") or 0) >= DETAIL_EVIDENCE_VERSION):
+            return False, "missing_v2_evidence"
+        # Reject malformed siblings directly if present on an incoming dict (e.g. siblings=1, [None], ["adapter_config.json"], [{"rfilename": ""}])
+        if "siblings" in m and m["siblings"] is not None:
+            sibs_m = m["siblings"]
+            if not isinstance(sibs_m, list) or any(
+                not isinstance(s, dict)
+                or not isinstance(s.get("rfilename") if s.get("rfilename") is not None else s.get("path"), str)
+                or not str(s.get("rfilename") if s.get("rfilename") is not None else s.get("path")).strip()
+                for s in sibs_m
+            ):
+                return False, "missing_v2_evidence"
+        if not has_verified_permissive_parents(m, parent_lookup=parent_lookup):
+            return False, "unverified_parent_license"
+        if is_reviewed_release:
+            expected_base = REVIEWED_POSTTRAIN_RELEASES[mid_low]
+            declared_low = {b.strip().lower() for b in _extract_declared_base_models(m)}
+            if expected_base not in declared_low:
+                return False, "parent_mismatch"
 
     # 3. Recency & multi-signal admission thresholds
     likes = _safe_int(m.get("likes"))
@@ -2062,7 +2580,7 @@ def admit_discovered_model(
     if created < min_cutoff:
         return False, "too_old"
 
-    if verified_step or companion_of_verified_step:
+    if verified_step or companion_of_verified_step or is_reviewed_release or paper_confirmed:
         pass
     else:
         is_tracked = org in official_orgs or org in trusted_posttrain_orgs
@@ -2071,17 +2589,16 @@ def admit_discovered_model(
                 if not (likes >= 15 or (likes >= 5 and downloads >= 2_000)):
                     return False, "low_signal_recent"
             elif created >= year_cutoff:
-                if not (likes >= 45 or (likes >= 10 and downloads >= 5_000)):
+                if not (likes >= 45 or (likes >= 10 and downloads >= 5_000) or (access_state == "gated" and likes >= 20)):
                     return False, "low_signal_year"
             else:
                 if not (likes >= 150 or (likes >= 25 and downloads >= 25_000)):
                     return False, "low_signal_old"
         else:
-            # Emerging non-tracked labs: original weights (no cross-org finetune), >= 2026,
-            # likes >= 180 OR (likes >= 30 AND downloads >= 25K) OR (official Arena matched AND likes >= 20)
+            # Emerging non-tracked labs: original weights (no cross-org finetune), >= 2026
             if created < year_cutoff or not (
-                likes >= 180
-                or (likes >= 30 and downloads >= 25_000)
+                likes >= 100
+                or (likes >= 25 and downloads >= 15_000)
                 or (arena_matched and likes >= 20)
             ):
                 return False, "below_untracked_bar"
@@ -2141,11 +2658,15 @@ def _merge_raw_model(existing, incoming):
 
 def _fetch_authoritative_model_detail(
     mid, detail_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S, cache_lock=None, http_budget=None,
+    require_v2=False,
 ):
-    """Fetch /api/models/{mid}?blobs=true with 24h status-aware caching (never caches transient/429/budget skips!).
-    When http_budget is supplied, charges EVERY live HTTP attempt BEFORE dispatch regardless of outcome.
-    Returns (detail_dict_or_None, status)."""
+    """Fetch /api/models/{mid}?blobs=true with 24h status-aware caching (v3.6-r4).
+    - Separates 'private' (401/403/private/disabled) from 'ok' (public metadata, EVEN WHEN gated!).
+    - Verifies Hub response info['id'] matches requested mid case-insensitively.
+    - Scans complete siblings & cardData.base_model_relation BEFORE compacting and stores evidenceVersion=2.
+    - Charges EVERY live HTTP attempt BEFORE dispatch regardless of outcome."""
     ck = "m:" + mid.lower()
+    req_org = mid.split("/", 1)[0] if "/" in mid else ""
     if isinstance(detail_cache, dict):
         if cache_lock:
             with cache_lock:
@@ -2155,12 +2676,19 @@ def _fetch_authoritative_model_detail(
         if (
             isinstance(ent, dict)
             and ent.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-            and ent.get("status") in ("ok", "not_found", "private_or_gated")
+            and ent.get("status") in ("ok", "not_found", "private", "private_or_gated")
             and (now_ts - float(ent.get("ts") or 0)) < 86400.0
         ):
-            if ent["status"] == "ok" and isinstance(ent.get("data"), dict):
-                return {**ent["data"], "_authoritative": True}, "ok"
-            return None, ent["status"]
+            st = ent["status"]
+            if st == "ok" and isinstance(ent.get("data"), dict):
+                data_d = ent["data"]
+                if (not require_v2) or int(data_d.get("evidenceVersion") or 0) >= DETAIL_EVIDENCE_VERSION:
+                    return {**data_d, "_authoritative": True}, "ok"
+            elif st in ("not_found", "private"):
+                return None, st
+            elif st == "private_or_gated" and req_org not in RESEARCH_OPEN_WEIGHT_ORGS:
+                # Non-research orgs retain 24h negative cache; allowlisted research labs migrate lazily
+                return None, "private_or_gated"
 
     if SCHEDULER.phase_remaining(min_remaining) < 2.5:
         return None, "budget_skipped"
@@ -2177,15 +2705,16 @@ def _fetch_authoritative_model_detail(
             http_budget["used"] = http_budget.get("used", 0) + 1
 
     try:
-        info = fetch_json(
-            f"https://huggingface.co/api/models/{mid}?blobs=true",
-            timeout=8, min_remaining=min_remaining, optional=True,
-        )
+        with SCHEDULER.active_subcap(http_budget, cache_lock):
+            info = fetch_json(
+                f"https://huggingface.co/api/models/{mid}?blobs=true",
+                timeout=8, min_remaining=min_remaining, optional=True,
+            )
     except urllib.error.HTTPError as exc:
         if exc.code in (404, 410):
             status = "not_found"
         elif exc.code in (401, 403):
-            status = "private_or_gated"
+            status = "private"
         else:
             return None, "transient_err"
         if isinstance(detail_cache, dict):
@@ -2203,37 +2732,49 @@ def _fetch_authoritative_model_detail(
 
     if not isinstance(info, dict) or not info.get("id"):
         return None, "transient_err"
-    if info.get("private") or info.get("gated"):
+    # Verify Hub response ID matches requested repo ID (reject mismatched/redirected repos)
+    if str(info.get("id") or "").strip().lower() != str(mid).strip().lower():
+        return None, "not_found"
+    if info.get("private") or info.get("disabled"):
         if isinstance(detail_cache, dict):
-            entry = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "status": "private_or_gated"}
+            entry = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "status": "private"}
             if cache_lock:
                 with cache_lock:
                     detail_cache[ck] = entry
             else:
                 detail_cache[ck] = entry
-        return {**info, "_authoritative": True}, "private_or_gated"
+        return {**info, "_authoritative": True}, "private"
 
-    # Trim bloated sibling/card fields before caching while preserving all verification evidence
+    # Scan COMPLETE siblings manifest & cardData.base_model_relation BEFORE compacting!
+    # ONLY stamp evidenceVersion=2 when the Hub response actually included a well-formed non-empty list of file dicts!
+    has_complete_siblings = _is_valid_siblings_manifest(info.get("siblings"))
+    has_disq_file, bm_rels = inspect_model_manifest(info)
+    gated_raw = info.get("gated")
+    siblings_list = info.get("siblings") if isinstance(info.get("siblings"), list) else []
     compact = {
         "id": info.get("id"),
+        "evidenceVersion": DETAIL_EVIDENCE_VERSION if has_complete_siblings else 1,
         "pipeline_tag": info.get("pipeline_tag"),
         "tags": info.get("tags") if isinstance(info.get("tags"), list) else [],
         "likes": _safe_int(info.get("likes")),
         "downloads": _safe_int(info.get("downloads")),
         "createdAt": info.get("createdAt"),
         "lastModified": info.get("lastModified"),
-        "gated": bool(info.get("gated")),
-        "private": bool(info.get("private")),
+        "gated": bool(gated_raw),
+        "gatedMode": str(gated_raw) if isinstance(gated_raw, str) else ("gated" if gated_raw else ""),
+        "private": False,
+        "hasDisqualifyingFile": bool(has_disq_file),
+        "baseModelRelation": bm_rels,
         "safetensors": info.get("safetensors") if isinstance(info.get("safetensors"), dict) else None,
         "cardData": {
             k: v for k, v in (info.get("cardData") or {}).items()
-            if k in ("license", "license_name", "base_model", "datasets", "pipeline_tag")
+            if k in ("license", "license_name", "base_model", "base_model_relation", "datasets", "pipeline_tag")
         } if isinstance(info.get("cardData"), dict) else {},
         "siblings": [
             {"rfilename": s.get("rfilename"), "size": s.get("size")}
-            for s in (info.get("siblings") or [])
+            for s in siblings_list
             if isinstance(s, dict) and is_real_weight_filename(s.get("rfilename", "")) and _is_valid_finite_size(s.get("size"), 1)
-        ][:6],
+        ][:12],
     }
     if isinstance(detail_cache, dict):
         entry = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "status": "ok", "data": compact}
@@ -2249,8 +2790,8 @@ def _build_discovered_model(m, arena_rows, step_proof=None):
     mid = m.get("id", "")
     org, short = mid.split("/", 1)
     tags = m.get("tags") if isinstance(m.get("tags"), list) else []
-    lic, is_open = extract_verified_license(m)
-    if not is_open:
+    lic, m_access, is_open, is_research = classify_model_license_access(m)
+    if not (is_open or is_research):
         return None
     arxiv_tags = sorted([t.replace("arxiv:", "") for t in tags if isinstance(t, str) and re.fullmatch(r"arxiv:(?:1[5-9]|2[0-9])(?:0[1-9]|1[0-2])\.\d{4,5}", t)], reverse=True)
     param_b = extract_param_b(m, "", mid)
@@ -2275,7 +2816,9 @@ def _build_discovered_model(m, arena_rows, step_proof=None):
         "stages": _infer_model_stages(short, tier),
         "releaseDate": str(m.get("createdAt") or m.get("lastModified") or "")[:10],
         "license": lic,
-        "licenseVerified": True,
+        "access": m_access,
+        "licenseVerified": bool(is_open),
+        "researchOpenWeight": bool(is_research),
         "weightVerified": True,
         "provenanceVerified": True,
         "likes": _safe_int(m.get("likes")),
@@ -2325,18 +2868,21 @@ def warm_transparent_suite_seeds(step_cache, backtrace_cache, seeded_step_budget
 def discover_trending_models(
     existing_ids, arena_rows, health=None, step_cache=None,
     seeded_step_budget=None, curated_models=None, return_meta=False,
-    backtrace_cache=None, rejected_ids=None,
+    backtrace_cache=None, rejected_ids=None, paper_model_nominations=None,
 ):
-    """Multi-channel open model discovery (v3.5-r6):
+    """Multi-channel open model discovery (v3.6-r4):
     1. First-claim TRANSPARENT_SUITE_SEEDS (domyn first) with dedicated 12-call step verification pool
-    2. Global trendingScore / likes / downloads / any-to-any + 24h v2 org likes + live createdAt (expand[]=downloads&cardData)
+    2. Global trendingScore / likes / downloads / any-to-any + dual-lane 24h org cache (unfiltered + text-gen) + 6h rotating createdAt within 24-call model-list budget
     3. Channel B: GGUF/quant parent nomination + bounded ?blobs=true authoritative detail fetch
     4. Channel C: LMArena official-org nomination via ARENA_ORG_TO_HF_ORGS
-    5. Canonical ID merge -> bounded detail fallback -> layered admission -> priority ranking (suite-preserving) -> per-org/global cap."""
+    5. Channel D (pre-selection!): author-controlled paper-released models + reviewed cross-org / OLMo .bin ?blobs=true inside shared 8-call detail budget
+    6. Canonical ID merge -> layered admission (open + recognized first-party research/gated + verified-parent cross-org) -> priority ranking -> per-org (24) & global (320) caps."""
     t0 = time.time()
     seen_existing = {x.lower() for x in existing_ids}
     official_orgs = set(TRACKED_MODEL_ORGS) | {"LLM360"}
-    recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    now_utc = datetime.now(timezone.utc)
+    recent_cutoff = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
+    max_valid_date = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d")
     year_cutoff = "2026-01-01"
     min_cutoff = "2025-01-01"
     now_ts = time.time()
@@ -2353,6 +2899,7 @@ def discover_trending_models(
     tel_step = {"nominated": 0, "verified": 0, "rejected": 0, "budgetSkipped": 0, "transientErrors": 0, "admitted": 0}
     tel_gguf = {"nominated": 0, "verified": 0, "rejected": 0, "budgetSkipped": 0, "transientErrors": 0, "admitted": 0}
     tel_arena = {"nominated": 0, "verified": 0, "rejected": 0, "budgetSkipped": 0, "transientErrors": 0, "admitted": 0}
+    tel_paper = {"nominated": 0, "verified": 0, "rejected": 0, "budgetSkipped": 0, "transientErrors": 0, "admitted": 0}
 
     raw_by_id = {}
     errors = []
@@ -2361,7 +2908,7 @@ def discover_trending_models(
     seeded_linked_ds = []      # ordered list of dataset IDs (TRANSPARENT_SUITE_SEEDS order, domyn first!)
     other_linked_ds = []
     step_orgs = set()
-    # Authoritative negative set + cached authoritative HTTP-200 details (distinguishes HTTP success from eligibility across runs!)
+    # Authoritative negative set + cached authoritative HTTP-200 details (v3.6-r4: separate private from gated!)
     authoritative_rejected_ids = {str(x).lower() for x in (rejected_ids or ()) if isinstance(x, str)}
     cached_auth_models = {}
     if isinstance(backtrace_cache, dict):
@@ -2373,23 +2920,32 @@ def discover_trending_models(
                 and (now_ts - float(bent.get("ts") or 0)) < 86400.0
             ):
                 mk = bck[2:].lower()
+                m_org_orig = (bent.get("data") or {}).get("id", mk).split("/", 1)[0] if isinstance(bent.get("data"), dict) else mk.split("/", 1)[0]
                 st = bent.get("status")
-                if st in ("not_found", "private_or_gated"):
+                if st in ("not_found", "private"):
                     authoritative_rejected_ids.add(mk)
+                elif st == "private_or_gated":
+                    # Preserve negative cache for non-research orgs; allowlisted research labs re-verify lazily
+                    if m_org_orig.lower() not in {o.lower() for o in RESEARCH_OPEN_WEIGHT_ORGS}:
+                        authoritative_rejected_ids.add(mk)
                 elif st == "ok" and isinstance(bent.get("data"), dict):
                     cached_auth_models[mk] = {**bent["data"], "_authoritative": True}
 
-    def _add_raw(row):
+    def _add_raw(row, authoritative=False):
         if not isinstance(row, dict):
             return
         mid = row.get("id")
         if not isinstance(mid, str) or "/" not in mid:
             return
+        if not authoritative:
+            # Never trust spoofed _authoritative or evidenceVersion fields from list-endpoint/cache rows!
+            if "_authoritative" in row or "evidenceVersion" in row:
+                row = {k_r: v_r for k_r, v_r in row.items() if k_r not in ("_authoritative", "evidenceVersion")}
         k = mid.lower()
-        if k in authoritative_rejected_ids and not row.get("_authoritative"):
+        if k in authoritative_rejected_ids and not authoritative:
             return
         base = raw_by_id.get(k)
-        if base is None and k in cached_auth_models and not row.get("_authoritative"):
+        if base is None and k in cached_auth_models and not authoritative:
             base = cached_auth_models[k]
         raw_by_id[k] = _merge_raw_model(base, row)
 
@@ -2413,10 +2969,10 @@ def discover_trending_models(
         s_org = seed["org"]
         tel_step["nominated"] += 1
         base_info, b_st = _fetch_authoritative_model_detail(base_id, backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S, cache_lock=cache_lock)
-        if b_st in ("not_found", "private_or_gated"):
+        if b_st in ("not_found", "private"):
             authoritative_rejected_ids.add(base_id.lower())
             if base_info:
-                _add_raw(base_info)
+                _add_raw(base_info, authoritative=True)
             tel_step["rejected"] += 1
             continue
         elif b_st == "budget_skipped":
@@ -2426,7 +2982,7 @@ def discover_trending_models(
             tel_step["transientErrors"] += 1
             continue
         else:
-            _add_raw(base_info)
+            _add_raw(base_info, authoritative=True)
 
         proof = verify_checkpoint_repo(ckpt_id, s_org, step_cache, seeded_step_budget, now_ts, min_remaining=MODELS_MIN_REMAINING_S, cache_lock=cache_lock)
         if proof.get("verified"):
@@ -2438,12 +2994,12 @@ def discover_trending_models(
                     seeded_linked_ds.append(did)
             if comp_id:
                 comp_info, c_st = _fetch_authoritative_model_detail(comp_id, backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S, cache_lock=cache_lock)
-                if c_st in ("not_found", "private_or_gated"):
+                if c_st in ("not_found", "private"):
                     authoritative_rejected_ids.add(comp_id.lower())
                     if comp_info:
-                        _add_raw(comp_info)
+                        _add_raw(comp_info, authoritative=True)
                 elif comp_info and c_st == "ok":
-                    _add_raw(comp_info)
+                    _add_raw(comp_info, authoritative=True)
                     if is_official_step_companion(comp_info, base_id):
                         verified_companions[comp_id.lower()] = base_id.lower()
         elif proof.get("status") == "budget_skipped":
@@ -2469,6 +3025,15 @@ def discover_trending_models(
     likes_cache = load_ttl_cache(HF_MODEL_LIKES_CACHE)
     likes_cache_dirty = False
     gguf_quant_rows = []
+    # Atomic list subcap covering BOTH global and per-org model list HTTP dispatches (<= MAX_MODEL_LIST_HTTP = 24)!
+    model_list_budget = {"used": 0, "limit": MAX_MODEL_LIST_HTTP}
+
+    def _charge_list_slot():
+        with cache_lock:
+            if model_list_budget["used"] >= model_list_budget["limit"]:
+                return False
+            model_list_budget["used"] += 1
+            return True
 
     for u, is_opt, cache_key in global_urls:
         if cache_key:
@@ -2483,10 +3048,11 @@ def discover_trending_models(
                     _add_raw(r)
                     gguf_quant_rows.append(r)
                 continue
-        if SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 2.5:
+        if SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 2.5 or not _charge_list_slot():
             break
         try:
-            rows_g = fetch_json(u, timeout=10, min_remaining=MODELS_MIN_REMAINING_S, optional=is_opt)
+            with SCHEDULER.active_subcap(model_list_budget, cache_lock):
+                rows_g = fetch_json(u, timeout=10, min_remaining=MODELS_MIN_REMAINING_S, optional=is_opt)
             if isinstance(rows_g, list):
                 for r in rows_g:
                     _add_raw(r)
@@ -2498,13 +3064,27 @@ def discover_trending_models(
             if not is_opt:
                 errors.append(f"global:{exc}")
 
-    # Load 24h v2 cache for slow-changing per-org likes queries (bounded cold fills <= MAX_COLD_ORG_LIKES_FILLS/run)
+    # Load 24h cache for per-org likes (unfiltered + separate text-generation lane for multimodal-heavy labs)
+    # and 6h-cached rotating createdAt refreshes, ALL sharing model_list_budget (<= MAX_MODEL_LIST_HTTP = 24)!
     scan_orgs = list(dict.fromkeys(list(TRACKED_MODEL_ORGS) + sorted(TRUSTED_POSTTRAIN_ORGS)))
-    cold_fill_counter = {"used": 0, "limit": MAX_COLD_ORG_LIKES_FILLS}
+    mm_heavy_set = set(MULTIMODAL_HEAVY_ORGS)
+
+    def _org_staleness(org):
+        nk = f"{org}:tgnew:v5" if org in mm_heavy_set else f"{org}:new"
+        c_new = likes_cache.get(nk)
+        ts_new = float(c_new.get("ts") or 0) if isinstance(c_new, dict) and c_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION else 0.0
+        c_lik = likes_cache.get(org)
+        has_lik = isinstance(c_lik, dict) and c_lik.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION and (now_ts - float(c_lik.get("ts") or 0)) < 86400.0
+        c_tg = likes_cache.get(f"{org}:tg:v5") if org in mm_heavy_set else {"ts": now_ts}
+        has_tg = (org not in mm_heavy_set) or (isinstance(c_tg, dict) and c_tg.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION and (now_ts - float(c_tg.get("ts") or 0)) < 86400.0)
+        return (0 if not has_lik else (1 if not has_tg else 2), ts_new, org.lower())
+
+    ordered_scan_orgs = sorted(scan_orgs, key=_org_staleness)
 
     def scan_org(org):
         nonlocal likes_cache_dirty
         out = []
+        # Lane 1: Unfiltered top-by-likes (24h TTL — preserves all multimodal VLMs & tagless checkpoint repos!)
         cached = likes_cache.get(org)
         if (
             isinstance(cached, dict)
@@ -2513,52 +3093,113 @@ def discover_trending_models(
             and isinstance(cached.get("rows"), list)
         ):
             out.extend(cached["rows"])
-        elif SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 8.0:
-            can_fill = False
-            with cache_lock:
-                if cold_fill_counter["used"] < cold_fill_counter["limit"]:
-                    cold_fill_counter["used"] += 1
-                    can_fill = True
-            if can_fill:
-                try:
+        elif SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 5.0 and _charge_list_slot():
+            try:
+                with SCHEDULER.active_subcap(model_list_budget, cache_lock):
                     rows_l = fetch_json(
                         f"https://huggingface.co/api/models?author={quote(org)}&sort=likes&direction=-1&limit=25{expand}",
                         timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
                     )
-                    if isinstance(rows_l, list):
-                        out.extend(rows_l)
+                if isinstance(rows_l, list):
+                    out.extend(rows_l)
+                    with cache_lock:
+                        likes_cache[org] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_l}
+                        likes_cache_dirty = True
+            except Exception:
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                    and isinstance(cached.get("rows"), list)
+                ):
+                    out.extend(cached["rows"])
+        elif (
+            isinstance(cached, dict)
+            and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and isinstance(cached.get("rows"), list)
+        ):
+            out.extend(cached["rows"])
+
+        # Lane 2: Dedicated text-generation top-by-likes (24h TTL, keyed separately as org:tg:v5) for multimodal-heavy labs
+        if org in mm_heavy_set:
+            tg_key = f"{org}:tg:v5"
+            cached_tg = likes_cache.get(tg_key)
+            if (
+                isinstance(cached_tg, dict)
+                and cached_tg.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                and (now_ts - float(cached_tg.get("ts") or 0)) < 86400.0
+                and isinstance(cached_tg.get("rows"), list)
+            ):
+                out.extend(cached_tg["rows"])
+            elif SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 5.0 and _charge_list_slot():
+                try:
+                    with SCHEDULER.active_subcap(model_list_budget, cache_lock):
+                        rows_tg = fetch_json(
+                            f"https://huggingface.co/api/models?author={quote(org)}&pipeline_tag=text-generation&sort=likes&direction=-1&limit=25{expand}",
+                            timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
+                        )
+                    if isinstance(rows_tg, list):
+                        out.extend(rows_tg)
                         with cache_lock:
-                            likes_cache[org] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_l}
+                            likes_cache[tg_key] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_tg}
                             likes_cache_dirty = True
                 except Exception:
-                    # Fallback ONLY to schema-compatible cached rows (never admit schema-less/v1/v2 stale rows!)
                     if (
-                        isinstance(cached, dict)
-                        and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-                        and isinstance(cached.get("rows"), list)
+                        isinstance(cached_tg, dict)
+                        and cached_tg.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                        and isinstance(cached_tg.get("rows"), list)
                     ):
-                        out.extend(cached["rows"])
+                        out.extend(cached_tg["rows"])
             elif (
-                isinstance(cached, dict)
-                and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-                and isinstance(cached.get("rows"), list)
+                isinstance(cached_tg, dict)
+                and cached_tg.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                and isinstance(cached_tg.get("rows"), list)
             ):
-                out.extend(cached["rows"])
-        # 2. Live newest releases while inside model budget
-        if SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 3.0:
+                out.extend(cached_tg["rows"])
+
+        # Lane 3: 6h-cached rotating newest releases (for multimodal-heavy labs filter to text-generation so ASR/vision/SAM repos don't crowd out MobileLLM/MiniCPM-SFT/Phi!)
+        new_key = f"{org}:tgnew:v5" if org in mm_heavy_set else f"{org}:new"
+        cached_new = likes_cache.get(new_key)
+        if (
+            isinstance(cached_new, dict)
+            and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and (now_ts - float(cached_new.get("ts") or 0)) < 6 * 3600.0
+            and isinstance(cached_new.get("rows"), list)
+        ):
+            out.extend(cached_new["rows"])
+        elif SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 3.0 and _charge_list_slot():
             try:
-                rows_c = fetch_json(
-                    f"https://huggingface.co/api/models?author={quote(org)}&sort=createdAt&direction=-1&limit=16{expand}",
-                    timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
+                new_url = (
+                    f"https://huggingface.co/api/models?author={quote(org)}&pipeline_tag=text-generation&sort=createdAt&direction=-1&limit=40{expand}"
+                    if org in mm_heavy_set
+                    else f"https://huggingface.co/api/models?author={quote(org)}&sort=createdAt&direction=-1&limit=16{expand}"
                 )
+                with SCHEDULER.active_subcap(model_list_budget, cache_lock):
+                    rows_c = fetch_json(
+                        new_url,
+                        timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
+                    )
                 if isinstance(rows_c, list):
                     out.extend(rows_c)
+                    with cache_lock:
+                        likes_cache[new_key] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_c}
+                        likes_cache_dirty = True
             except Exception:
-                pass
+                if (
+                    isinstance(cached_new, dict)
+                    and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                    and isinstance(cached_new.get("rows"), list)
+                ):
+                    out.extend(cached_new["rows"])
+        elif (
+            isinstance(cached_new, dict)
+            and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and isinstance(cached_new.get("rows"), list)
+        ):
+            out.extend(cached_new["rows"])
         return out
 
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for res in ex.map(scan_org, scan_orgs):
+        for res in ex.map(scan_org, ordered_scan_orgs):
             for r in res:
                 _add_raw(r)
 
@@ -2599,14 +3240,14 @@ def discover_trending_models(
         if dst in ("transient_err", "rate_limited"):
             tel_gguf["transientErrors"] += 1
             continue
-        if dst in ("not_found", "private_or_gated"):
+        if dst in ("not_found", "private", "private_or_gated"):
             authoritative_rejected_ids.add(parent.lower())
             if detail:
-                _add_raw(detail)
+                _add_raw(detail, authoritative=True)
             tel_gguf["rejected"] += 1
             continue
         if detail and dst == "ok":
-            _add_raw(detail)
+            _add_raw(detail, authoritative=True)
             gguf_nominated_ids.add(parent.lower())
             tel_gguf["verified"] += 1
         else:
@@ -2642,7 +3283,7 @@ def discover_trending_models(
                 arena_org_queries.append(hf_o)
     tel_arena["nominated"] = len(arena_org_queries)
     arena_seeded_ids = set()
-    arena_q_used = 0
+    arena_budget = {"used": 0, "limit": MAX_ARENA_SEED_QUERIES}
     arena_cache_dirty = False
     for hf_o in arena_org_queries:
         cent = arena_seed_cache.get(hf_o)
@@ -2658,15 +3299,16 @@ def discover_trending_models(
                     arena_seeded_ids.add(r["id"].lower())
             tel_arena["verified"] += 1
             continue
-        if arena_q_used >= MAX_ARENA_SEED_QUERIES or SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 3.0:
+        if arena_budget["used"] >= arena_budget["limit"] or SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 3.0:
             tel_arena["budgetSkipped"] += 1
             continue
-        arena_q_used += 1
+        arena_budget["used"] += 1
         try:
-            rows_a = fetch_json(
-                f"https://huggingface.co/api/models?author={quote(hf_o)}&sort=likes&direction=-1&limit=15{expand}",
-                timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
-            )
+            with SCHEDULER.active_subcap(arena_budget):
+                rows_a = fetch_json(
+                    f"https://huggingface.co/api/models?author={quote(hf_o)}&sort=likes&direction=-1&limit=15{expand}",
+                    timeout=8, min_remaining=MODELS_MIN_REMAINING_S, optional=True,
+                )
             if isinstance(rows_a, list):
                 for r in rows_a:
                     _add_raw(r)
@@ -2756,12 +3398,12 @@ def discover_trending_models(
                 if probe_id.lower() in raw_by_id:
                     continue
                 c_det, c_st = _fetch_authoritative_model_detail(probe_id, backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S, cache_lock=cache_lock)
-                if c_st in ("not_found", "private_or_gated"):
+                if c_st in ("not_found", "private"):
                     authoritative_rejected_ids.add(probe_id.lower())
                     if c_det:
-                        _add_raw(c_det)
+                        _add_raw(c_det, authoritative=True)
                 elif c_det and c_st == "ok":
-                    _add_raw(c_det)
+                    _add_raw(c_det, authoritative=True)
                     if is_official_step_companion(c_det, base_id):
                         comp_cands.append(c_det)
                         break
@@ -2769,33 +3411,114 @@ def discover_trending_models(
             comp_cands.sort(key=lambda r: (0 if re.search(r"[-_]sft$", r["id"], re.I) else 1, -_safe_int(r.get("likes")), r["id"].lower()))
             verified_companions[comp_cands[0]["id"].lower()] = base_low
 
-    # Bounded authoritative ?blobs=true detail fallback for list rows missing safetensors stats (e.g. legacy .bin models)
-    detail_fb_budget = {"used": 0, "limit": 6}
-    for k in sorted(raw_by_id.keys()):
-        if detail_fb_budget["used"] >= detail_fb_budget["limit"] or SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 3.0:
-            break
-        row = raw_by_id[k]
-        if k in seen_existing or k in authoritative_rejected_ids or row.get("_authoritative") or has_verified_weight_evidence(row):
+    # ---- SHARED 8-CALL AUTHORITATIVE v2 DETAIL BUDGET: Channel D paper models + reviewed cross-org + OLMo .bin fallback ----
+    shared_detail_budget = {"used": 0, "limit": MAX_SHARED_DETAIL_HTTP}
+    paper_confirmed_ids = set()
+
+    # 1. Channel D: Author-controlled paper-released model nominations (BEFORE ranking & caps!)
+    for p_mid, p_meta in sorted((paper_model_nominations or {}).items()):
+        p_low = str(p_mid or "").strip().lower()
+        if not p_low or "/" not in p_low or p_low in seen_existing or p_low in authoritative_rejected_ids:
             continue
-        short = row["id"].split("/", 1)[1]
-        if row.get("pipeline_tag") not in ("text-generation", "image-text-to-text", "any-to-any") or MODEL_EXCLUDE_RE.search(short):
-            continue
-        _, ok_l = extract_verified_license(row)
-        if not ok_l or _safe_int(row.get("likes")) < 45:
-            continue
+        tel_paper["nominated"] += 1
         det, dst = _fetch_authoritative_model_detail(
-            row["id"], backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S,
-            cache_lock=cache_lock, http_budget=detail_fb_budget,
+            p_meta.get("id", p_mid), backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S,
+            cache_lock=cache_lock, http_budget=shared_detail_budget, require_v2=True,
         )
-        if dst in ("not_found", "private_or_gated"):
-            authoritative_rejected_ids.add(k)
-        if det:
-            _add_raw(det)
+        if dst == "budget_skipped":
+            tel_paper["budgetSkipped"] += 1
+            continue
+        if dst in ("rate_limited", "transient_err"):
+            tel_paper["transientErrors"] += 1
+            continue
+        if dst in ("not_found", "private") or not det:
+            authoritative_rejected_ids.add(p_low)
+            tel_paper["rejected"] += 1
+            continue
+        tel_paper["verified"] += 1
+        # Corroborate across ALL nominating papers (official HF Daily Papers linkedModels first, then bidirectional repo->paper arxiv:<id>!)
+        det_created = _parse_valid_iso_date(det.get("createdAt") or det.get("lastModified"), max_date=max_valid_date)
+        det_tags_low = {t.strip().lower() for t in (det.get("tags") or []) if isinstance(t, str)}
+        cand_papers = list(p_meta.get("papers") or [p_meta])
+        cand_papers.sort(
+            key=lambda x: (1 if x.get("officialDailyPaper") else 0, str(x.get("date") or ""), str(x.get("arxivId") or "")),
+            reverse=True,
+        )
+        matched_paper = None
+        for cp in cand_papers:
+            p_date = _parse_valid_iso_date(cp.get("date"), max_date=max_valid_date)
+            date_ok = False
+            if det_created and p_date:
+                try:
+                    _dd = (datetime.strptime(det_created, "%Y-%m-%d").date() - datetime.strptime(p_date, "%Y-%m-%d").date()).days
+                    date_ok = (-90 <= _dd <= 30)
+                except ValueError:
+                    date_ok = False
+            if not date_ok or not _paper_title_matches_repo_name(det["id"].split("/", 1)[1], cp.get("title", "")):
+                continue
+            cp_ax = str(cp.get("arxivId") or "").strip()
+            is_official_dp = bool(cp.get("officialDailyPaper"))
+            repo_links_paper = bool(cp_ax and f"arxiv:{cp_ax.lower()}" in det_tags_low)
+            if is_official_dp or repo_links_paper:
+                matched_paper = cp
+                break
+        if matched_paper is not None:
+            # Attach arXiv tag only if corroborated; never override canonical tags
+            det_tags = list(det.get("tags") or [])
+            ax_id = str(matched_paper.get("arxivId") or "").strip()
+            if ax_id and f"arxiv:{ax_id.lower()}" not in det_tags_low:
+                det_tags.append(f"arxiv:{ax_id}")
+            det = {**det, "tags": det_tags}
+            _add_raw(det, authoritative=True)
+            paper_confirmed_ids.add(det["id"].lower())
+        else:
+            tel_paper["rejected"] += 1
+
+    # 2. Reviewed post-training milestones & trusted cross-org candidates needing v2 full-manifest detail
+    cross_org_refresh_cands = []
+    for r_mid in sorted(REVIEWED_POSTTRAIN_RELEASES.keys()):
+        if r_mid not in seen_existing and r_mid not in authoritative_rejected_ids:
+            existing_r = raw_by_id.get(r_mid)
+            if not (existing_r and existing_r.get("_authoritative") and int(existing_r.get("evidenceVersion") or 0) >= DETAIL_EVIDENCE_VERSION):
+                cross_org_refresh_cands.append((0, existing_r["id"] if existing_r else r_mid))
+    for k in sorted(raw_by_id.keys()):
+        if k in seen_existing or k in authoritative_rejected_ids:
+            continue
+        row = raw_by_id[k]
+        org_r, short_r = row["id"].split("/", 1)
+        if row.get("pipeline_tag") not in ("text-generation", "image-text-to-text", "any-to-any") or MODEL_EXCLUDE_RE.search(short_r):
+            continue
+        if _has_cross_org_base_model(row, org_r) and org_r in TRUSTED_POSTTRAIN_ORGS and not (row.get("_authoritative") and int(row.get("evidenceVersion") or 0) >= DETAIL_EVIDENCE_VERSION):
+            if has_verified_permissive_parents(row, parent_lookup=raw_by_id):
+                cross_org_refresh_cands.append((1, row["id"]))
+        elif not has_full_checkpoint_weight_evidence(row) and not row.get("_authoritative"):
+            # Bounded ?blobs=true fallback for tracked-org models lacking safetensors stats (e.g. OLMo-2 2.97 GB .bin)
+            _, _, ok_l, ok_r = classify_model_license_access(row)
+            if (ok_l or ok_r) and (org_r in official_orgs or _safe_int(row.get("likes")) >= 45) and (_safe_int(row.get("likes")) >= 25 or _safe_int(row.get("downloads")) >= 1_000):
+                cross_org_refresh_cands.append((2, row["id"]))
+
+    cross_org_refresh_cands.sort(key=lambda x: (x[0], x[1].lower()))
+    seen_ref = set()
+    for _, ref_id in cross_org_refresh_cands:
+        rk = ref_id.lower()
+        if rk in seen_ref:
+            continue
+        if SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) < 3.0:
+            break
+        seen_ref.add(rk)
+        det, dst = _fetch_authoritative_model_detail(
+            ref_id, backtrace_cache, now_ts, min_remaining=MODELS_MIN_REMAINING_S,
+            cache_lock=cache_lock, http_budget=shared_detail_budget, require_v2=True,
+        )
+        if dst in ("not_found", "private"):
+            authoritative_rejected_ids.add(rk)
+        if det and dst == "ok":
+            _add_raw(det, authoritative=True)
 
     save_atomic_json(HF_BACKTRACE_CACHE, backtrace_cache)
     save_atomic_json(HF_STEP_SUITES_CACHE, step_cache)
 
-    # ---- ADMIT ALL FIRST -> THEN PRIORITY RANK -> THEN APPLY PER-ORG (18) & GLOBAL (260) CAPS ----
+    # ---- ADMIT ALL FIRST -> THEN PRIORITY RANK -> THEN APPLY PER-ORG (24) & GLOBAL (320) CAPS ----
     cutoff_180 = (datetime.now(timezone.utc) - timedelta(days=180)).strftime("%Y-%m-%d")
     admitted_items = []
     for k in sorted(raw_by_id.keys()):
@@ -2804,16 +3527,18 @@ def discover_trending_models(
         m = raw_by_id[k]
         is_step = k in verified_step_proofs
         is_comp = k in verified_companions
+        is_paper = k in paper_confirmed_ids
         ar_hit = match_arena({"id": m["id"], "name": m["id"].split("/", 1)[-1]}, arena_rows)
         ok, _ = admit_discovered_model(
             m, seen_existing, official_orgs, TRUSTED_POSTTRAIN_ORGS, {},
             recent_cutoff=recent_cutoff, year_cutoff=year_cutoff, min_cutoff=min_cutoff,
             verified_step=is_step, companion_of_verified_step=is_comp,
             arena_matched=bool(ar_hit), check_org_cap=False,
+            parent_lookup=raw_by_id, paper_confirmed=is_paper,
         )
         if not ok:
             continue
-        priority = 3 if is_step else (2 if is_comp else (1 if ar_hit else 0))
+        priority = 3 if is_step else (2 if (is_comp or is_paper or k in REVIEWED_POSTTRAIN_RELEASES) else (1 if ar_hit else 0))
         admitted_items.append((priority, m))
 
     # Deterministic priority sort (suite priority -> recency -> likes -> downloads -> date -> stable id tie-breaker)
@@ -2848,6 +3573,8 @@ def discover_trending_models(
             tel_gguf["admitted"] += 1
         if mid.lower() in arena_seeded_ids:
             tel_arena["admitted"] += 1
+        if mid.lower() in paper_confirmed_ids:
+            tel_paper["admitted"] += 1
         if len(discovered) >= MAX_AUTO_MODELS_TOTAL:
             break
 
@@ -2862,11 +3589,14 @@ def discover_trending_models(
             "elapsedSec": round(time.time() - t0, 2),
             "rawCount": len(raw_by_id),
             "keptCount": len(discovered),
+            "listHttpUsed": model_list_budget.get("used", 0),
+            "detailHttpUsed": shared_detail_budget.get("used", 0),
             "error": "; ".join(errors[:2]),
         }
         health["hf_step_suites"] = {"status": _chan_status(tel_step), **tel_step, "httpUsed": seeded_step_budget.get("used", 0), "error": ""}
         health["hf_gguf_backtrace"] = {"status": _chan_status(tel_gguf), **tel_gguf, "httpUsed": gguf_budget.get("used", 0), "error": ""}
-        health["hf_arena_seed"] = {"status": _chan_status(tel_arena), **tel_arena, "httpUsed": arena_q_used, "error": ""}
+        health["hf_arena_seed"] = {"status": _chan_status(tel_arena), **tel_arena, "httpUsed": arena_budget["used"], "error": ""}
+        health["hf_paper_models"] = {"status": _chan_status(tel_paper), **tel_paper, "httpUsed": shared_detail_budget.get("used", 0), "error": ""}
 
     meta = {
         "stepOrgs": sorted(step_orgs),
@@ -2882,7 +3612,13 @@ def enrich_dataset(spec):
     definitive_http_reject = False
     try:
         info = fetch_json(f"https://huggingface.co/api/datasets/{did}", timeout=10, min_remaining=CURATED_DS_MIN_REMAINING_S)
-        verified = bool(info and info.get("id"))
+        if isinstance(info, dict) and info.get("id"):
+            if str(info.get("id") or "").strip().lower() == str(did).strip().lower():
+                verified = True
+            else:
+                info = {}
+                verified = False
+                definitive_http_reject = True
     except urllib.error.HTTPError as exc:
         info = {}
         definitive_http_reject = exc.code in (401, 403, 404, 410)
@@ -2983,7 +3719,12 @@ def enrich_benchmark(spec, bench_cache=None):
     transient_err = False
     try:
         info = fetch_json(f"https://huggingface.co/api/datasets/{bid}", timeout=10, min_remaining=CURATED_DS_MIN_REMAINING_S)
-        verified = bool(isinstance(info, dict) and info.get("id") and not info.get("private"))
+        if isinstance(info, dict) and info.get("id"):
+            if str(info.get("id") or "").strip().lower() == str(bid).strip().lower() and not info.get("private"):
+                verified = True
+            else:
+                info = {}
+                verified = False
     except urllib.error.HTTPError as exc:
         info = {}
         # Never use grace on definitive 4xx (404 deleted, 401/403 private/revoked, 410 gone)
@@ -3124,7 +3865,8 @@ def _fetch_linked_dataset_detail(
             http_budget["used"] = http_budget.get("used", 0) + 1
 
     try:
-        info = fetch_json(f"https://huggingface.co/api/datasets/{did}", timeout=8, min_remaining=min_remaining, optional=True)
+        with SCHEDULER.active_subcap(http_budget, cache_lock):
+            info = fetch_json(f"https://huggingface.co/api/datasets/{did}", timeout=8, min_remaining=min_remaining, optional=True)
     except RateLimitPausedError:
         return None, "rate_limited", False
     except urllib.error.HTTPError as exc:
@@ -3276,6 +4018,15 @@ def discover_datasets_and_benchmarks(
     ds_likes_cache = load_ttl_cache(HF_DS_LIKES_CACHE)
     cache_dirty = False
     cache_lock = threading.Lock()
+    # Atomic list subcap covering BOTH global and per-org dataset list HTTP dispatches (<= MAX_DS_LIST_HTTP = 24)!
+    ds_list_budget = {"used": 0, "limit": MAX_DS_LIST_HTTP}
+
+    def _charge_ds_list_slot():
+        with cache_lock:
+            if ds_list_budget["used"] >= ds_list_budget["limit"]:
+                return False
+            ds_list_budget["used"] += 1
+            return True
 
     global_ds_urls = (
         (f"https://huggingface.co/api/datasets?sort=trendingScore&direction=-1&limit=100{expand}", False, None),
@@ -3294,10 +4045,11 @@ def discover_datasets_and_benchmarks(
             ):
                 raw_pool.extend(cent["rows"])
                 continue
-        if SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) < 2.0:
+        if SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) < 2.0 or not _charge_ds_list_slot():
             break
         try:
-            rows_g = fetch_json(u, timeout=10, min_remaining=LEDGER_MIN_REMAINING_S, optional=is_opt)
+            with SCHEDULER.active_subcap(ds_list_budget, cache_lock):
+                rows_g = fetch_json(u, timeout=10, min_remaining=LEDGER_MIN_REMAINING_S, optional=is_opt)
             if isinstance(rows_g, list):
                 raw_pool.extend(rows_g)
                 if cache_key:
@@ -3307,12 +4059,19 @@ def discover_datasets_and_benchmarks(
             if not is_opt:
                 errors.append(f"global:{exc}")
 
-    cold_ds_fill = {"used": 0, "limit": MAX_COLD_ORG_LIKES_FILLS}
+    def _ds_org_staleness(org):
+        c_new = ds_likes_cache.get(f"{org}:new")
+        ts_new = float(c_new.get("ts") or 0) if isinstance(c_new, dict) and c_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION else 0.0
+        c_lik = ds_likes_cache.get(org)
+        has_lik = isinstance(c_lik, dict) and c_lik.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION and (now_ts - float(c_lik.get("ts") or 0)) < 86400.0
+        return (0 if not has_lik else 1, ts_new, org.lower())
+
+    ordered_ds_orgs = sorted(union_orgs, key=_ds_org_staleness)
 
     def scan_org(org):
         nonlocal cache_dirty
         res = []
-        # 1. Top-by-likes cached 24h (v2 schema, bounded cold fills)
+        # 1. Top-by-likes cached 24h (bounded atomically by ds_list_budget)
         cached = ds_likes_cache.get(org)
         if (
             isinstance(cached, dict)
@@ -3321,51 +4080,70 @@ def discover_datasets_and_benchmarks(
             and isinstance(cached.get("rows"), list)
         ):
             res.extend(cached["rows"])
-        elif SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) > 8.0:
-            can_fill = False
-            with cache_lock:
-                if cold_ds_fill["used"] < cold_ds_fill["limit"]:
-                    cold_ds_fill["used"] += 1
-                    can_fill = True
-            if can_fill:
-                try:
+        elif SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) > 4.0 and _charge_ds_list_slot():
+            try:
+                with SCHEDULER.active_subcap(ds_list_budget, cache_lock):
                     rows_l = fetch_json(
                         f"https://huggingface.co/api/datasets?author={quote(org)}&sort=likes&direction=-1&limit=14{expand}",
                         timeout=8, min_remaining=LEDGER_MIN_REMAINING_S, optional=True,
                     )
-                    if isinstance(rows_l, list):
-                        res.extend(rows_l)
-                        with cache_lock:
-                            ds_likes_cache[org] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_l}
-                            cache_dirty = True
-                except Exception:
-                    if (
-                        isinstance(cached, dict)
-                        and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-                        and isinstance(cached.get("rows"), list)
-                    ):
-                        res.extend(cached["rows"])
-            elif (
-                isinstance(cached, dict)
-                and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-                and isinstance(cached.get("rows"), list)
-            ):
-                res.extend(cached["rows"])
-        # 2. Live newest datasets/benchmarks while inside ledger budget
-        if SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) > 2.0:
+                if isinstance(rows_l, list):
+                    res.extend(rows_l)
+                    with cache_lock:
+                        ds_likes_cache[org] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_l}
+                        cache_dirty = True
+            except Exception:
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                    and isinstance(cached.get("rows"), list)
+                ):
+                    res.extend(cached["rows"])
+        elif (
+            isinstance(cached, dict)
+            and cached.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and isinstance(cached.get("rows"), list)
+        ):
+            res.extend(cached["rows"])
+        # 2. 6h-cached rotating newest datasets/benchmarks (eliminates 70 uncached createdAt calls every run!)
+        new_key = f"{org}:new"
+        cached_new = ds_likes_cache.get(new_key)
+        if (
+            isinstance(cached_new, dict)
+            and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and (now_ts - float(cached_new.get("ts") or 0)) < 6 * 3600.0
+            and isinstance(cached_new.get("rows"), list)
+        ):
+            res.extend(cached_new["rows"])
+        elif SCHEDULER.phase_remaining(LEDGER_MIN_REMAINING_S) > 2.0 and _charge_ds_list_slot():
             try:
-                rows_c = fetch_json(
-                    f"https://huggingface.co/api/datasets?author={quote(org)}&sort=createdAt&direction=-1&limit=14{expand}",
-                    timeout=8, min_remaining=LEDGER_MIN_REMAINING_S, optional=True,
-                )
+                with SCHEDULER.active_subcap(ds_list_budget, cache_lock):
+                    rows_c = fetch_json(
+                        f"https://huggingface.co/api/datasets?author={quote(org)}&sort=createdAt&direction=-1&limit=14{expand}",
+                        timeout=8, min_remaining=LEDGER_MIN_REMAINING_S, optional=True,
+                    )
                 if isinstance(rows_c, list):
                     res.extend(rows_c)
+                    with cache_lock:
+                        ds_likes_cache[new_key] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "rows": rows_c}
+                        cache_dirty = True
             except Exception:
-                pass
+                if (
+                    isinstance(cached_new, dict)
+                    and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+                    and isinstance(cached_new.get("rows"), list)
+                ):
+                    res.extend(cached_new["rows"])
+        elif (
+            isinstance(cached_new, dict)
+            and cached_new.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+            and isinstance(cached_new.get("rows"), list)
+        ):
+            res.extend(cached_new["rows"])
         return res
 
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for res in ex.map(scan_org, union_orgs):
+        for res in ex.map(scan_org, ordered_ds_orgs):
             raw_pool.extend(res)
 
     if cache_dirty:
@@ -3631,29 +4409,313 @@ _PAPER_DS_GENERIC_TOKENS = {
 }
 
 
-def extract_hf_datasets_from_pdf_bytes(pdf_bytes):
-    """Extract deduplicated Hugging Face dataset repo IDs from PDF /URI annotations and bounded FlateDecode streams."""
-    if not isinstance(pdf_bytes, (bytes, bytearray)) or not pdf_bytes:
-        return []
-    import zlib
-    found = []
-    seen = set()
+_HF_MODEL_URL_RE = re.compile(r"https?://huggingface\.co/([A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*)")
+_HF_NON_MODEL_PREFIXES = {"datasets", "spaces", "papers", "blog", "collections", "docs", "models", "organizations", "settings", "join", "login"}
+_PDF_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|without|neither|nor|none|unavailable|unreleased|unauthorized|unofficial|unverified|"
+    r"fail(?:s|ed|ing)?\s+to|withhold(?:s|ing)?|withheld|refuse[ds]?|cannot|can['’]t|won['’]t|"
+    r"don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|"
+    r"copy\s+of|re-?upload(?:ed)?|mirror|fake|placeholder|coming\s+soon|will\s+be)\b",
+    re.I,
+)
+_PDF_CITED_TEACHER_RE = re.compile(
+    r"\b(?:teacher[s]?|baseline[s]?|judge[s]?|verifier[s]?|evaluator[s]?|critic[s]?|oracle[s]?|"
+    r"reward\s+model[s]?|backbone[s]?|competitor[s]?|competing|opponent[s]?|third[- ]party|3rd[- ]party|external|off[- ]the[- ]shelf|"
+    r"links?\s+to|related\s+model[s]?|other\s+model[s]?|previous\s+model[s]?|prior\s+model[s]?|top[- ]?\d+|"
+    r"another\s+(?:team|group|lab|author|org|paper|model)|other\s+(?:team|group|lab|author|org)[s]?|"
+    r"their\s+(?:model[s]?|weights|checkpoint[s]?)|(?:we|and|while)\s+use\b|using|adopt(?:s|ed|ing)?|employ(?:s|ed|ing)?|"
+    r"compare[ds]?|comparing|comparison|versus|vs|outperform(?:s|ed|ing)?|beat(?:s|ing)?|"
+    r"evaluate[ds]?|evaluating|benchmark(?:s|ed|ing)?|test(?:s|ed|ing)?\s+(?:on|against|with|the)|"
+    r"distill(?:ed|ing)?\s+from|reference[sd]?|prior\s+work|existing\s+model[s]?|"
+    r"pretrained\s+from|initialized\s+from|built\s+on|based\s+on|adapted\s+from|derived\s+from|fine-?tuned\s+from|"
+    r"use[ds]?\s+(?:it|this|that|them)?\s*as\b|as\s+(?:a|an|the|one\s+of\s+(?:our|the))\s+(?:teacher|judge|baseline|verifier|evaluator|critic|backbone|reward))\b",
+    re.I,
+)
+_PDF_RELEASE_CTX_RE = re.compile(
+    r"^\s*(?:"
+    r"we\s+(?:hereby\s+)?(?:release|open[- ]source|publish)\s+"
+    r"(?:our\s+(?:(?:pretrain(?:ed)?|base|sft|instruct|chat|code\s+and|[A-Za-z][\w.-]*\d[\w.-]*)\s+)?(?:model[s]?|model\s+weights|weights|checkpoint[s]?)"
+    r"|the\s+(?:(?:pretrain(?:ed)?|base|sft|instruct|chat|[A-Za-z][\w.-]*\d[\w.-]*)\s+)?(?:model|model\s+weights|weights|checkpoint))"
+    r"|our\s+(?:(?:pretrain(?:ed)?|base|sft|instruct|chat|[A-Za-z][\w.-]*\d[\w.-]*)\s+)?(?:model[s]?|model\s+weights|weights|checkpoint[s]?)"
+    r"(?:\s+and\s+(?:code|data|datasets))?\s+(?:are|is)\s+(?:now\s+)?(?:publicly\s+|openly\s+|freely\s+)?(?:available|released|hosted)"
+    r")\s*(?:(?:at|on|via|here|on\s+hugging\s*face)\s*[:(\[]?|[:(\[]\s*)\s*$",
+    re.I,
+)
+_PDF_REFERENCES_HEADING_RE = re.compile(r"\b(?:References|REFERENCES|Bibliography|BIBLIOGRAPHY)\b")
+_PDF_DISAVOWAL_PREFIX_RE = re.compile(
+    r"\b(?:falsely|false(?:hood)?|false\s+claim|someone\s+(?:falsely\s+)?claims?|claims?\s+that|allegedly|"
+    r"according\s+to|unauthorized|unofficial|unverified|hoax|counterfeit|rumor|misattributed|erroneous(?:ly)?|"
+    r"fabricat(?:ed|ing|ion)|fake[ds]?|forged|fraudulent|"
+    r"(?:statement|sentence|claim|quote|link|url|release|announcement)\s+(?:has\s+been|was|is)\s+(?:[a-z]+\s+){0,2}(?:retracted|withdrawn)|"
+    r"bogus|spurious|fictitious|fictional|untrue|inaccurate|misleading|unfounded|unsubstantiated|disputed|"
+    r"disavow(?:s|ed|ing)?|den(?:y|ies|ied)|invalid(?:ated)?|hypothetical|satirical|parody|counterexample|"
+    r"mock|dummy|placeholder|spoof(?:ed|ing)?|not\s+(?:true|real|ours|released|available|endorsed|affiliated)|"
+    r"do(?:es)?\s+not\s+(?:trust|believe|endorse|release)|never\s+released|"
+    r"(?:the\s+following|this\s+following|below|next)\s+(?:statement|sentence|claim|quote|excerpt|example|line|text|link|url))\b",
+    re.I,
+)
+_LOWER_ABBREV_WORDS = frozenset({
+    "abbr", "abst", "acad", "acct", "admin", "aero", "agcy", "agric", "airp", "anth", "approx",
+    "arch", "args", "assess", "assn", "assoc", "auth", "auto", "biol", "bldg", "blvd", "bsmt",
+    "chap", "chem", "clin", "comm", "commn", "comte", "concl", "conf", "cons", "const", "cont",
+    "corp", "counc", "couns", "crim", "dent", "deps", "dept", "dipl", "dist", "docs", "econ",
+    "educ", "elec", "engl", "epil", "excl", "exec", "expwy", "exts", "figs", "funcs", "geog",
+    "glos", "govt", "guid", "helip", "hist", "hldg", "hlth", "hosp", "incl", "inst", "intl",
+    "intr", "libs", "ling", "maint", "math", "meas", "mech", "meth", "mgmt", "misc", "mktg",
+    "mods", "natl", "nurs", "nutr", "opts", "orig", "para", "param", "params", "pent", "pharm",
+    "phil", "phys", "pkgs", "pkwy", "pref", "prev", "prob", "proc", "procs", "prof", "prog",
+    "proj", "prol", "prov", "prtg", "psych", "publ", "refs", "rehab", "repos", "repr", "resp",
+    "rlty", "sect", "sept", "serv", "shpg", "spec", "specs", "stat", "stats", "stor", "subd",
+    "subj", "summ", "supp", "supt", "symp", "tech", "theat", "ther", "tour", "trans", "transl",
+    "transp", "trav", "trng", "univ", "util", "vals", "vars", "vers", "vill", "ware", "whol",
+})
+_PAPER_NOUN_RE = r"(?:paper|preprint|work|manuscript|article|submission|study|report)"
+_RELEASE_NOUN_RE = r"(?:paper|preprint|work|manuscript|article|submission|study|report|model(?:\s+(?:weights|release|checkpoint[s]?))?|weights|release|checkpoint[s]?)"
+_RETRACT_ADV_RE = (
+    r"(?:(?!(?:hardly|scarcely|barely|unlikely|falsely|incorrectly|wrongly|allegedly|supposedly|erroneously)\b)[a-z]{2,}ly"
+    r"|now|hereby|also|already|just|still|since|then|hence|therefore|thus|again|further)"
+)
+_ATTRIBUTIVE_AFTER_RE = r"(?!\s+(?:papers|articles|studies|preprints|works|manuscripts|submissions|publications|reports|models|benchmarks|datasets|claims|statements|entries|records|items)\b)"
+_ACTIVE_WITHDRAW_VERB_RE = r"(?:withdr(?:ew|aw(?:s|n|ing)?)|retract(?:s|ed|ing)?)"
+_DECIDE_TO_RE = (
+    rf"(?:(?:decide[ds]?|deciding|chose|chosen|choose[s]?|wish(?:es)?|want[s]?|need[s]?|"
+    rf"plan(?:s|ned|ning)?|intend(?:s|ed|ing)?|opt(?:s|ed|ing)?|elect(?:s|ed|ing)?|"
+    rf"had|have|has|forced|compelled|obliged)\s+to\s+(?:{_RETRACT_ADV_RE}\s+){{0,2}})"
+)
+_PAPER_SELF_RETRACT_RES = (
+    # 1. Passive retraction/withdrawal of THIS / OUR paper or release (strict adverbs only — rejects "is a study of retracted papers" & "has not been retracted")
+    re.compile(
+        rf"\b(?:this|our)\s+{_RELEASE_NOUN_RE}\s+"
+        rf"(?:(?:has|have)\s+(?:{_RETRACT_ADV_RE}\s+){{0,2}}been|was|were|(?:is|are)(?:\s+being)?|will\s+(?:{_RETRACT_ADV_RE}\s+){{0,1}}be|must\s+be|should\s+be)\s+"
+        rf"(?:{_RETRACT_ADV_RE}\s+){{0,3}}(?:retracted|withdrawn)\b{_ATTRIBUTIVE_AFTER_RE}",
+        re.I,
+    ),
+    # 2. Passive retraction/withdrawal of "the <paper>" at clause start OR explicitly attributed to authors / arXiv / error
+    re.compile(
+        rf"(?:^|[.!?;]\s+|[:\[]\s*)the\s+{_PAPER_NOUN_RE}\s+"
+        rf"(?:has\s+(?:{_RETRACT_ADV_RE}\s+){{0,2}}been|was|is(?:\s+being)?|will\s+(?:{_RETRACT_ADV_RE}\s+){{0,1}}be)\s+"
+        rf"(?:{_RETRACT_ADV_RE}\s+){{0,3}}(?:retracted|withdrawn)\b{_ATTRIBUTIVE_AFTER_RE}"
+        rf"|\bthe\s+{_PAPER_NOUN_RE}\s+"
+        rf"(?:has\s+(?:{_RETRACT_ADV_RE}\s+){{0,2}}been|was|is(?:\s+being)?|will\s+(?:{_RETRACT_ADV_RE}\s+){{0,1}}be)\s+"
+        rf"(?:{_RETRACT_ADV_RE}\s+){{0,3}}(?:retracted|withdrawn)\s+"
+        rf"(?:by\s+(?:the\s+|its\s+)?authors?|from\s+(?:arxiv|consideration|publication|the\s+proceedings)|due\s+to)\b",
+        re.I,
+    ),
+    # 3. Active first-person ("we" / "(the) author(s)") withdrawing/retracting THIS / OUR / THE paper or release (incl. past tense "withdrew", "have since withdrawn", "decided to formally withdraw")
+    re.compile(
+        rf"\b(?:we|(?:the\s+)?authors?)\s+"
+        rf"(?:(?:{_RETRACT_ADV_RE}|must|should|will|shall|is|are|has|have|were|was|been)\s+){{0,4}}"
+        rf"(?:{_DECIDE_TO_RE})?"
+        rf"{_ACTIVE_WITHDRAW_VERB_RE}\s+"
+        rf"(?:this|our|the)\s+{_RELEASE_NOUN_RE}\b",
+        re.I,
+    ),
+    # 4. Active announcement or explicit decision of retraction/withdrawal of THIS / OUR / THE paper or release
+    re.compile(
+        rf"\b(?:we|(?:the\s+)?authors?)\s+"
+        rf"(?:(?:{_RETRACT_ADV_RE}|is|are|has|have|will|must)\s+){{0,3}}"
+        rf"(?:announc(?:es?|ed|ing)|issu(?:es?|ed|ing)|request(?:s|ed|ing)?)\s+"
+        rf"(?:a\s+|the\s+|this\s+|our\s+)?(?:{_RETRACT_ADV_RE}\s+){{0,1}}(?:retraction|withdrawal)\s+(?:of|for)\s+"
+        rf"(?:this|our|the)\s+{_RELEASE_NOUN_RE}\b"
+        rf"|\b(?:our|the\s+authors['’]?)\s+(?:{_RETRACT_ADV_RE}\s+){{0,1}}(?:decision|request)\s+to\s+"
+        rf"(?:{_RETRACT_ADV_RE}\s+){{0,2}}{_ACTIVE_WITHDRAW_VERB_RE}\s+(?:this|our|the)\s+{_RELEASE_NOUN_RE}\b",
+        re.I,
+    ),
+    # 5. Anchored arXiv/editorial withdrawal or retraction notice (sentence/clause start or bracketed/parenthesized tag; never matches "We study papers withdrawn by the authors")
+    re.compile(
+        rf"(?:^|[.!?;]\s+|[:\[]\s*)(?:"
+        rf"(?:{_RETRACT_ADV_RE}\s+){{0,2}}(?:retracted|withdrawn)(?:\s+by\s+(?:the\s+)?authors?|\s*[:\]\-–—.!?;]|\s+due\s+to|\s+from\s+arxiv|\s*$)"
+        rf"|{_PAPER_NOUN_RE}\s+(?:(?:has\s+(?:{_RETRACT_ADV_RE}\s+){{0,2}}been|was|is)\s+)?(?:{_RETRACT_ADV_RE}\s+){{0,2}}(?:retracted|withdrawn)\b{_ATTRIBUTIVE_AFTER_RE}"
+        rf"|(?:retraction|withdrawal)\s+notice\b"
+        rf"|notice\s+of\s+(?:retraction|withdrawal)\b"
+        rf")|[\(\[]\s*(?:{_RETRACT_ADV_RE}\s+){{0,1}}(?:retracted|withdrawn)(?:\s+by\s+(?:the\s+)?authors?)?\s*[\)\]]",
+        re.I,
+    ),
+)
+PAPER_PDF_MODELS_CTX_VERSION = 15
 
-    def _collect(text):
+
+def _is_paper_self_retracted(text):
+    """Return True iff text contains an explicit self-retraction/withdrawal statement for THIS paper (avoiding false positives on meta-studies of other retracted papers)."""
+    norm = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not norm:
+        return False
+    return any(rx.search(norm) for rx in _PAPER_SELF_RETRACT_RES)
+
+
+def _parse_valid_iso_date(raw, max_date=None):
+    """Parse a strict calendar-valid YYYY-MM-DD date or full ISO-8601 timestamp (UTC-normalized when tz-aware); reject invalid dates ('2026-13-40'), trailing junk ('2026-12-25junk'), and far-future bogus dates."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            datetime.strptime(s, "%Y-%m-%d").date()
+        except ValueError:
+            return ""
+        d = s
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?", s):
+        try:
+            iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc)
+        except ValueError:
+            return ""
+        d = dt.date().isoformat()
+    else:
+        return ""
+    if max_date and d > max_date:
+        return ""
+    return d
+
+
+def _is_sentence_end_dot(text, i):
+    """Fail-closed allowlist for true sentence-terminating periods.
+    ONLY allows '.' preceded by a standalone purely-lowercase word of >=4 letters with a vowel
+    (automatically rejecting ALL capitalized abbreviations like Govt., Intl., U.S., Ph.D., Dr., Fig.,
+    all 1-3 letter abbreviations like e.g., i.e., vs., al., and all dotted initialisms)
+    and followed by end-of-text or whitespace + an uppercase sentence start."""
+    if text[i] != ".":
+        return False
+    n = len(text)
+    if i + 1 < n and not text[i + 1].isspace():
+        return False
+    # Scan back over the contiguous non-whitespace token immediately before '.'
+    k = i - 1
+    while k >= 0 and not text[k].isspace() and text[k] not in "([{\"'":
+        k -= 1
+    tok = text[k + 1 : i]
+    # Strict allowlist: purely lowercase ASCII letters, len >= 4, contains a vowel, not a known lowercase abbrev
+    if len(tok) < 4 or not tok.isascii() or not tok.isalpha() or not tok.islower():
+        return False
+    if not any(c in "aeiouy" for c in tok) or tok in _LOWER_ABBREV_WORDS:
+        return False
+    j = i + 1
+    while j < n and text[j].isspace():
+        j += 1
+    if j < n and not text[j].isupper():
+        return False
+    return True
+
+
+def _is_sentence_end_punct(text, i):
+    ch = text[i]
+    if ch == ".":
+        return _is_sentence_end_dot(text, i)
+    if ch in "!?":
+        n = len(text)
+        if i + 1 < n and not text[i + 1].isspace():
+            return False
+        j = i + 1
+        while j < n and text[j].isspace():
+            j += 1
+        if j < n and not text[j].isupper():
+            return False
+        return True
+    return False
+
+
+def _find_sentence_bounds(text, start_idx, end_idx, max_back=2000, max_fwd=400):
+    """Locate the true full sentence [s_start, s_end] containing [start_idx, end_idx].
+    Uses fail-closed allowlist punctuation detection (never splits on newlines, semicolons, capitalized abbreviations like Govt./Intl./U.S./Ph.D.,
+    short abbreviations, or lowercase continuations); returns (None, None) fail-closed if sentence bounds exceed limits."""
+    scan_lo = max(0, start_idx - max_back)
+    s_start = None
+    for i in range(start_idx - 1, scan_lo - 1, -1):
+        if _is_sentence_end_punct(text, i):
+            s_start = i + 1
+            break
+    if s_start is None:
+        if scan_lo == 0:
+            s_start = 0
+        else:
+            return None, None
+
+    scan_hi = min(len(text), end_idx + max_fwd)
+    s_end = None
+    for i in range(end_idx, scan_hi):
+        if (i == end_idx and text[i] == "." and (i + 1 >= len(text) or text[i + 1].isspace())) or _is_sentence_end_punct(text, i):
+            s_end = i
+            break
+    if s_end is None:
+        if scan_hi == len(text):
+            s_end = len(text)
+        else:
+            return None, None
+    return s_start, s_end
+
+
+def _is_author_release_url_context(text, start_idx, end_idx):
+    """Require the ENTIRE verified pre-URL sentence (normalizing line-wraps & spaces, NEVER truncating or splitting on newlines)
+    to fullmatch an explicit first-person author-release clause, ZERO false-attribution/disavowal cues in the preceding 320 chars,
+    AND zero negation/unauthorized/third-party/comparison/evaluation/teacher/judge framing in the sentence."""
+    s_start, s_end = _find_sentence_bounds(text, start_idx, end_idx)
+    if s_start is None or s_end is None:
+        return False
+    if s_start > 0:
+        pre_wide = re.sub(r"\s+", " ", text[max(0, start_idx - 320) : s_start])
+        if _PDF_DISAVOWAL_PREFIX_RE.search(pre_wide) or _is_paper_self_retracted(pre_wide):
+            return False
+    pre = re.sub(r"\s+", " ", text[s_start:start_idx]).strip()
+    post = re.sub(r"\s+", " ", text[end_idx:s_end]).strip()
+    if not pre:
+        return False
+    pre_for_match = pre + (" " if pre[-1] not in ":([/" else "")
+    local_ctx = f"{pre} {post}".strip()
+    if _PDF_NEGATION_RE.search(local_ctx) or _PDF_CITED_TEACHER_RE.search(local_ctx):
+        return False
+    return bool(_PDF_RELEASE_CTX_RE.fullmatch(pre_for_match))
+
+
+def extract_hf_links_from_pdf_bytes(pdf_bytes):
+    """Extract deduplicated HF dataset & author-released model repo IDs from PDF /URI annotations and bounded FlateDecode streams.
+    Returns {'datasets': [did, ...], 'models': [mid, ...]}.
+    For models, ONLY extracts from pre-References decoded text streams with affirmative author-release context (NEVER context-free /URI or bibliography)."""
+    if not isinstance(pdf_bytes, (bytes, bytearray)) or not pdf_bytes:
+        return {"datasets": [], "models": [], "retracted": False}
+    import zlib
+    datasets = []
+    models = []
+    seen_ds = set()
+    seen_m = set()
+
+    def _collect_datasets(text):
         for m in _HF_DS_URL_RE.finditer(text):
             did = m.group(1).rstrip(".,;:)]}>")
             if "/" in did:
                 nk = norm_id_key(did)
-                if nk not in seen:
-                    seen.add(nk)
-                    found.append(did)
+                if nk not in seen_ds:
+                    seen_ds.add(nk)
+                    datasets.append(did)
 
-    # 1. Direct PDF /URI annotations (fast, catches header/icon/footnote hyperlinks)
+    def _collect_models(text):
+        for m in _HF_MODEL_URL_RE.finditer(text):
+            rid = m.group(1).rstrip(".,;:)]}>")
+            if "/" not in rid:
+                continue
+            prefix = rid.split("/", 1)[0].lower()
+            if prefix in _HF_NON_MODEL_PREFIXES:
+                continue
+            url_end = m.start(1) + len(rid)
+            if not _is_author_release_url_context(text, m.start(), url_end):
+                continue
+            nk = rid.lower()
+            if nk not in seen_m:
+                seen_m.add(nk)
+                models.append(rid)
+
+    # 1. Direct PDF /URI annotations -> datasets ONLY (bare /URI annotations lack sentence context to distinguish released vs cited models!)
     for m in re.finditer(rb"/URI\s*\(([^)]{1,300})\)", pdf_bytes):
-        _collect(m.group(1).decode("latin1", errors="ignore"))
+        url_txt = m.group(1).decode("latin1", errors="ignore")
+        _collect_datasets(url_txt)
 
-    # 2. Bounded FlateDecode streams (catches PDFs where URI objects sit inside ObjStm compressed object streams)
+    # 2. Bounded FlateDecode streams (first 60 streams, <= 512 KB decompressed each)
     streams_checked = 0
+    seen_references = False
+    pdf_retracted = False
     for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S):
         if streams_checked >= 60:
             break
@@ -3664,11 +4726,225 @@ def extract_hf_datasets_from_pdf_bytes(pdf_bytes):
         try:
             dobj = zlib.decompressobj()
             dec = dobj.decompress(raw_s, 512 * 1024)
-            if b"huggingface.co/datasets/" in dec:
-                _collect(dec.decode("latin1", errors="ignore"))
+            dec_txt = dec.decode("latin1", errors="ignore")
+            if "huggingface.co/" in dec_txt:
+                _collect_datasets(dec_txt)
+            if not seen_references:
+                ref_m = _PDF_REFERENCES_HEADING_RE.search(dec_txt)
+                if ref_m:
+                    seen_references = True
+                    pre_ref_txt = dec_txt[:ref_m.start()]
+                else:
+                    pre_ref_txt = dec_txt
+                if _is_paper_self_retracted(pre_ref_txt):
+                    pdf_retracted = True
+                    models.clear()
+                    seen_m.clear()
+                elif not pdf_retracted and "huggingface.co/" in pre_ref_txt:
+                    _collect_models(pre_ref_txt)
         except Exception:
             continue
-    return found
+    return {"datasets": [] if pdf_retracted else datasets, "models": [] if pdf_retracted else models, "retracted": bool(pdf_retracted)}
+
+
+def extract_hf_datasets_from_pdf_bytes(pdf_bytes):
+    """Backward-compatible wrapper returning deduplicated HF dataset repo IDs from PDF bytes."""
+    return extract_hf_links_from_pdf_bytes(pdf_bytes)["datasets"]
+
+
+def _is_valid_pdf_link_cache_entry(ent, now_ts):
+    """Shared validator for PAPER_DS_LINK_CACHE entries across model and dataset discovery."""
+    return (
+        isinstance(ent, dict)
+        and ent.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
+        and (now_ts - float(ent.get("ts") or 0)) < 7 * 86400.0
+        and isinstance(ent.get("datasets"), list)
+        and isinstance(ent.get("models"), list)
+        and isinstance(ent.get("retracted"), bool)
+        and int(ent.get("modelsCtxVersion") or 0) >= PAPER_PDF_MODELS_CTX_VERSION
+    )
+
+
+def _build_pdf_link_cache_entry(extracted, now_ts):
+    """Shared writer for PAPER_DS_LINK_CACHE so dataset & model scans persist identical versioned retraction/link fields."""
+    retracted = bool(extracted.get("retracted"))
+    return {
+        "ts": now_ts,
+        "schemaVersion": HF_CACHE_SCHEMA_VERSION,
+        "modelsCtxVersion": PAPER_PDF_MODELS_CTX_VERSION,
+        "datasets": [] if retracted else list(extracted.get("datasets") or []),
+        "models": [] if retracted else list(extracted.get("models") or []),
+        "retracted": retracted,
+    }
+
+
+def nominate_paper_linked_models(methods_history, hf_daily_early, now_ts):
+    """Channel D (pre-selection): nominate author-controlled paper-released HF models BEFORE model ranking/caps.
+    - Accepts BOTH arXiv URLs and HF Daily Papers URLs (https://huggingface.co/papers/<id>).
+    - Reads cached PDF extractions from PAPER_DS_LINK_CACHE (treats legacy entries missing 'models' or modelsCtxVersion<2 as cache miss!).
+    - Applies strict author-release context checking on summary URLs and harvests official HF Daily Papers linkedModels.
+    - Never uses standalone repo-side arXiv tags as proof (requires an author-controlled paper link)."""
+    now_utc = datetime.now(timezone.utc)
+    cutoff_30 = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
+    max_valid_date = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d")
+    pdf_cache = load_ttl_cache(PAPER_DS_LINK_CACHE)
+    pdf_dirty = False
+
+    papers_by_ax = {}
+    # Combine HF Daily Papers (Step 1) + saved rolling methods history (merge duplicate ax_id so linkedModels/summary/title are never dropped!)
+    sources = list(hf_daily_early or [])
+    if isinstance(methods_history, dict):
+        sources.extend(methods_history.values())
+    elif isinstance(methods_history, list):
+        sources.extend(methods_history)
+    for item in sources:
+        if not isinstance(item, dict):
+            continue
+        ax_id = str(item.get("arxivId") or "").strip()
+        if not re.fullmatch(r"\d{4}\.\d{4,5}", ax_id):
+            link = str(item.get("link") or "")
+            am = re.search(r"(?:arxiv\.org/abs/|huggingface\.co/papers/)(\d{4}\.\d{4,5})", link)
+            if not am:
+                continue
+            ax_id = am.group(1)
+        pdate = _parse_valid_iso_date(item.get("date"), max_date=max_valid_date)
+        linked_models = [
+            str(x).strip() for x in (item.get("linkedModels") or [])
+            if isinstance(x, str) and "/" in x and x.strip().split("/", 1)[0].lower() not in _HF_NON_MODEL_PREFIXES
+        ]
+        title_s = str(item.get("title") or "").strip()
+        summ_s = str(item.get("summary") or "").strip()
+        prev_p = papers_by_ax.get(ax_id)
+        if prev_p is None:
+            papers_by_ax[ax_id] = {
+                "arxivId": ax_id,
+                "title": title_s,
+                "titles": [title_s] if title_s else [],
+                "summary": summ_s,
+                "summaries": [summ_s] if summ_s else [],
+                "link": f"https://arxiv.org/abs/{ax_id}",
+                "date": pdate,
+                "linkedModels": list(dict.fromkeys(linked_models)),
+            }
+        else:
+            if title_s and title_s not in prev_p["titles"]:
+                prev_p["titles"].append(title_s)
+                if not prev_p["title"]:
+                    prev_p["title"] = title_s
+            if summ_s and summ_s not in prev_p["summaries"]:
+                prev_p["summaries"].append(summ_s)
+                if not prev_p["summary"]:
+                    prev_p["summary"] = summ_s
+            if pdate and pdate > prev_p["date"]:
+                prev_p["date"] = pdate
+            for lm in linked_models:
+                if lm not in prev_p["linkedModels"]:
+                    prev_p["linkedModels"].append(lm)
+    papers = sorted(
+        (p for p in papers_by_ax.values() if p["date"] and p["date"] >= cutoff_30),
+        key=lambda p: (p["date"], p["arxivId"]),
+        reverse=True,
+    )
+
+    nominations = {}
+
+    def _matched_paper_title(short, p_item):
+        for t in (p_item.get("titles") or ([p_item["title"]] if p_item.get("title") else [])):
+            if _paper_title_matches_repo_name(short, t):
+                return t
+        return None
+
+    def _add_nomination(rid, p_item, official_dp=False, title_override=None):
+        rk = rid.lower()
+        cand = {
+            "id": rid,
+            "arxivId": p_item["arxivId"],
+            "title": title_override if title_override is not None else p_item["title"],
+            "summary": p_item["summary"],
+            "link": p_item["link"],
+            "date": p_item["date"],
+            "officialDailyPaper": bool(official_dp),
+        }
+        existing = nominations.get(rk)
+        if existing is None:
+            nominations[rk] = {**cand, "papers": [cand]}
+            return
+        papers_list = existing.setdefault("papers", [{k: v for k, v in existing.items() if k != "papers"}])
+        seen_p = {(x.get("arxivId"), bool(x.get("officialDailyPaper"))) for x in papers_list}
+        if (cand["arxivId"], cand["officialDailyPaper"]) not in seen_p:
+            papers_list.append(cand)
+        if cand["officialDailyPaper"] and not existing.get("officialDailyPaper"):
+            existing.update(cand)
+            existing["papers"] = papers_list
+
+    pdf_scans_used = 0
+    for p in papers:
+        ax_id = p["arxivId"]
+        summaries_list = p.get("summaries") or ([p["summary"]] if p.get("summary") else [])
+        titles_list = p.get("titles") or ([p["title"]] if p.get("title") else [])
+        if any(_is_paper_self_retracted(s) for s in summaries_list) or any(_is_paper_self_retracted(t) for t in titles_list):
+            continue
+
+        # Resolve cached or bounded PDF scan BEFORE emitting any nomination so PDF-only retraction vetoes linkedModels & summaries too!
+        ent = pdf_cache.get(ax_id) if isinstance(pdf_cache, dict) else None
+        pdf_retracted = False
+        if _is_valid_pdf_link_cache_entry(ent, now_ts):
+            cand_models = ent["models"]
+            pdf_retracted = bool(ent["retracted"])
+        elif pdf_scans_used < MAX_PAPER_PDF_SCANS and SCHEDULER.phase_remaining(MODELS_MIN_REMAINING_S) > 4.0:
+            pdf_scans_used += 1
+            try:
+                pdf_bytes = SCHEDULER.fetch(
+                    f"https://arxiv.org/pdf/{ax_id}",
+                    timeout=8, use_memo=False, min_remaining=MODELS_MIN_REMAINING_S, optional=True, max_bytes=PAPER_PDF_MAX_BYTES,
+                )
+                extracted = extract_hf_links_from_pdf_bytes(pdf_bytes)
+                entry = _build_pdf_link_cache_entry(extracted, now_ts)
+                pdf_cache[ax_id] = entry
+                pdf_dirty = True
+                pdf_retracted = entry["retracted"]
+                cand_models = entry["models"]
+            except Exception:
+                cand_models = []
+        else:
+            cand_models = []
+
+        if pdf_retracted:
+            continue
+
+        # 0. Official HF Daily Papers linked models (structured Hub linkage, still corroborated by title & date!)
+        for rid in p.get("linkedModels") or ():
+            short = rid.split("/", 1)[1]
+            mt = _matched_paper_title(short, p)
+            if mt is not None and not MODEL_EXCLUDE_RE.search(short):
+                _add_nomination(rid, p, official_dp=True, title_override=mt)
+
+        # 1. Harvest explicit author-release HF model links independently from EACH distinct summary for this arXiv ID (never concatenating!)
+        for summ_txt in summaries_list:
+            for m in _HF_MODEL_URL_RE.finditer(summ_txt):
+                rid = m.group(1).rstrip(".,;:)]}>")
+                if "/" not in rid or rid.split("/", 1)[0].lower() in _HF_NON_MODEL_PREFIXES:
+                    continue
+                url_end = m.start(1) + len(rid)
+                if not _is_author_release_url_context(summ_txt, m.start(), url_end):
+                    continue
+                short = rid.split("/", 1)[1]
+                mt = _matched_paper_title(short, p)
+                if mt is not None and not MODEL_EXCLUDE_RE.search(short):
+                    _add_nomination(rid, p, official_dp=False, title_override=mt)
+
+        # 2. PDF-extracted models (already verified & non-retracted above)
+        for rid in cand_models:
+            if "/" not in rid:
+                continue
+            short = rid.split("/", 1)[1]
+            mt = _matched_paper_title(short, p)
+            if mt is not None and not MODEL_EXCLUDE_RE.search(short):
+                _add_nomination(rid, p, official_dp=False, title_override=mt)
+
+    if pdf_dirty:
+        save_atomic_json(PAPER_DS_LINK_CACHE, pdf_cache)
+    return nominations
 
 
 def _paper_title_matches_repo_name(short, paper_title):
@@ -3695,10 +4971,11 @@ def _paper_dataset_matches_paper(did, paper_title, arxiv_id, ds_info, paper_date
     if has_arxiv_tag:
         return True
 
-    # Require date proximity: createdAt within [paper_date - 90d, paper_date + 30d]
-    ds_created = str(ds_info.get("createdAt") or ds_info.get("lastModified") or "")[:10]
-    p_date = str(paper_date or "")[:10]
-    if not (len(ds_created) == 10 and len(p_date) == 10):
+    # Require date proximity: createdAt within [paper_date - 90d, paper_date + 30d] and calendar/future-valid
+    max_valid_date = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%d")
+    ds_created = _parse_valid_iso_date(ds_info.get("createdAt") or ds_info.get("lastModified"), max_date=max_valid_date)
+    p_date = _parse_valid_iso_date(paper_date, max_date=max_valid_date)
+    if not (ds_created and p_date):
         return False
     try:
         dt_ds = datetime.strptime(ds_created, "%Y-%m-%d").date()
@@ -3725,6 +5002,7 @@ def discover_paper_linked_datasets(
     now_ts = time.time()
     now_utc = datetime.now(timezone.utc)
     cutoff_30 = (now_utc - timedelta(days=30)).strftime("%Y-%m-%d")
+    max_valid_date = (now_utc + timedelta(days=2)).strftime("%Y-%m-%d")
     seen_ds = {norm_id_key(x) for x in (existing_ds_ids or ())}
     seen_bench = {norm_id_key(x) for x in (existing_bench_ids or ())}
     auth_rejected = {norm_id_key(x) for x in (rejected_ds_ids or ())}
@@ -3750,13 +5028,17 @@ def discover_paper_linked_datasets(
         if not am:
             continue
         ax_id = am.group(1)
-        pdate = str(m.get("date") or "")[:10]
-        if pdate < cutoff_30 or ax_id in seen_ax:
+        pdate = _parse_valid_iso_date(m.get("date"), max_date=max_valid_date)
+        if not pdate or pdate < cutoff_30 or ax_id in seen_ax:
+            continue
+        title_s = str(m.get("title") or "")
+        summ_s = str(m.get("summary") or "")
+        if _is_paper_self_retracted(title_s) or _is_paper_self_retracted(summ_s):
             continue
         seen_ax.add(ax_id)
         arxiv_papers.append({
             "arxivId": ax_id,
-            "title": str(m.get("title") or ""),
+            "title": title_s,
             "link": f"https://arxiv.org/abs/{ax_id}",
             "date": pdate,
             "stage": str(m.get("stage") or ""),
@@ -3773,12 +5055,9 @@ def discover_paper_linked_datasets(
         ax_id = p["arxivId"]
         tel["papersChecked"] += 1
         ent = pdf_cache.get(ax_id) if isinstance(pdf_cache, dict) else None
-        if (
-            isinstance(ent, dict)
-            and ent.get("schemaVersion") == HF_CACHE_SCHEMA_VERSION
-            and (now_ts - float(ent.get("ts") or 0)) < 7 * 86400.0
-            and isinstance(ent.get("datasets"), list)
-        ):
+        if _is_valid_pdf_link_cache_entry(ent, now_ts):
+            if ent["retracted"]:
+                continue
             cand_dids = ent["datasets"]
         else:
             if pdf_scans_used >= MAX_PAPER_PDF_SCANS:
@@ -3790,9 +5069,13 @@ def discover_paper_linked_datasets(
                     f"https://arxiv.org/pdf/{ax_id}",
                     timeout=8, use_memo=False, min_remaining=2.0, optional=True, max_bytes=PAPER_PDF_MAX_BYTES,
                 )
-                cand_dids = extract_hf_datasets_from_pdf_bytes(pdf_bytes)
-                pdf_cache[ax_id] = {"ts": now_ts, "schemaVersion": HF_CACHE_SCHEMA_VERSION, "datasets": cand_dids}
+                extracted_links = extract_hf_links_from_pdf_bytes(pdf_bytes)
+                entry = _build_pdf_link_cache_entry(extracted_links, now_ts)
+                pdf_cache[ax_id] = entry
                 pdf_dirty = True
+                if entry["retracted"]:
+                    continue
+                cand_dids = entry["datasets"]
             except Exception:
                 tel["transientErrors"] += 1
                 continue
@@ -4147,9 +5430,18 @@ def fetch_hf_daily_papers(now_ts):
         summary = make_excerpt(it.get("summary") or paper.get("summary") or "")
         if not title:
             continue
+        raw_models = it.get("models") if isinstance(it.get("models"), list) else (paper.get("models") if isinstance(paper.get("models"), list) else [])
+        linked_models = []
+        for rm in raw_models:
+            if isinstance(rm, str) and "/" in rm:
+                linked_models.append(rm.strip())
+            elif isinstance(rm, dict) and isinstance(rm.get("id"), str) and "/" in rm["id"]:
+                linked_models.append(rm["id"].strip())
         out.append({
             "title": title,
             "link": f"https://huggingface.co/papers/{pid}",
+            "arxivId": str(pid) if re.fullmatch(r"\d{4}\.\d{4,5}", str(pid)) else "",
+            "linkedModels": linked_models,
             "summary": summary,
             "date": parse_iso(it.get("publishedAt") or paper.get("publishedAt"), now_ts),
             "source": "HF Daily Papers",
@@ -4947,8 +6239,8 @@ def main():
     health_channels = {}
     print(f"[fetch_sources] Starting run={run_id} at {datetime.now(BJT).strftime('%Y-%m-%d %H:%M:%S BJT')}")
 
-    # 0-1. Pre-stage (HF Daily Papers + LMArena) bounded strictly to PRE_STAGE_MIN_REMAINING_S (115s)
-    with SCHEDULER.phase_reserve(PRE_STAGE_MIN_REMAINING_S):
+    # 0-1. Pre-stage (HF Daily Papers + LMArena) bounded strictly to PRE_STAGE_MIN_REMAINING_S (115s) & Hub reserve=110
+    with SCHEDULER.phase_reserve(PRE_STAGE_MIN_REMAINING_S), SCHEDULER.host_request_reserve("huggingface.co", 110):
         t_hfp = time.time()
         hf_daily_early = []
         hf_daily_err = ""
@@ -4996,7 +6288,9 @@ def main():
             and isinstance(ent.get("rec"), dict)
         ):
             rec = dict(ent["rec"])
-            if rec.get("hfVerified") and rec.get("licenseVerified") and rec.get("weightVerified") and rec.get("provenanceVerified"):
+            if rec.get("hfVerified") and (rec.get("licenseVerified") or rec.get("researchOpenWeight")) and rec.get("weightVerified") and rec.get("provenanceVerified"):
+                rec.setdefault("access", "open" if rec.get("licenseVerified") else "research")
+                rec.setdefault("researchOpenWeight", False)
                 # Always reset Arena fields BEFORE re-matching so stale Elo never persists when re-match fails!
                 rec["arenaElo"] = None
                 rec["arenaRank"] = None
@@ -5014,7 +6308,7 @@ def main():
             step_cache=step_cache, step_budget=curated_step_budget,
             now_ts=now_ts, cache_lock=step_cache_lock,
         )
-        if rec.get("hfVerified") and rec.get("licenseVerified") and rec.get("weightVerified") and rec.get("provenanceVerified"):
+        if rec.get("hfVerified") and (rec.get("licenseVerified") or rec.get("researchOpenWeight")) and rec.get("weightVerified") and rec.get("provenanceVerified"):
             # Persist in 24h curated_cache unless a step model was only transiently budget_skipped
             if not (spec.get("tier") == "step" and rec.get("tier") != "step" and rec.get("stepStatus") in ("budget_skipped", "transient_err")):
                 with curated_lock:
@@ -5028,7 +6322,7 @@ def main():
                     curated_cache_dirty = True
         return rec
 
-    with SCHEDULER.phase_reserve(MODELS_MIN_REMAINING_S):
+    with SCHEDULER.phase_reserve(MODELS_MIN_REMAINING_S), SCHEDULER.host_request_reserve("huggingface.co", 55):
         # Step 2A: Strictly reserve & execute TRANSPARENT_SUITE_SEEDS (domyn FIRST!) BEFORE curated fan-out!
         warm_transparent_suite_seeds(
             step_cache, backtrace_cache, seeded_step_budget, now_ts,
@@ -5042,19 +6336,26 @@ def main():
             futs = [ex.submit(_cached_model, spec) for spec in CURATED_MODELS]
             for fut in as_completed(futs):
                 rec = fut.result()
-                # Fail-closed: require public HF repo, permissive license, verified weights AND same-org provenance!
-                if rec.get("hfVerified") and rec.get("licenseVerified") and rec.get("weightVerified") and rec.get("provenanceVerified"):
+                # Fail-closed: require public HF repo, open or recognized first-party research license, verified weights AND provenance!
+                if rec.get("hfVerified") and (rec.get("licenseVerified") or rec.get("researchOpenWeight")) and rec.get("weightVerified") and rec.get("provenanceVerified"):
+                    rec.setdefault("access", "open" if rec.get("licenseVerified") else "research")
+                    rec.setdefault("researchOpenWeight", False)
                     models.append(rec)
                 elif rec.get("definitiveReject"):
                     curated_rejected_model_ids.add(rec["id"].lower())
 
-        # Step 2C: Multi-channel discovery (Channels A/B/C + global/org scans)
+        # Step 2C: Channel D paper-linked model nominations (from saved rolling methods history + Step 1 HF Daily Papers)
+        saved_mh = load_ttl_cache(METHODS_HISTORY_FILE) if METHODS_HISTORY_FILE.exists() else {}
+        paper_model_noms = nominate_paper_linked_models(saved_mh, hf_daily_early, now_ts)
+
+        # Step 2D: Multi-channel discovery (Channels A/B/C/D + dual-lane org scans)
         disc_models, disc_meta = discover_trending_models(
             {m["id"] for m in models}, arena["rows"],
             health=health_channels, step_cache=step_cache,
             seeded_step_budget=seeded_step_budget, curated_models=models,
             return_meta=True, backtrace_cache=backtrace_cache,
             rejected_ids=curated_rejected_model_ids,
+            paper_model_nominations=paper_model_noms,
         )
         models.extend(disc_models)
         save_atomic_json(HF_STEP_SUITES_CACHE, step_cache)
@@ -5082,8 +6383,8 @@ def main():
                 if isinstance(did, str) and "/" in did and did.split("/", 1)[0].lower() == m_org.lower() and did not in all_linked_ds:
                     all_linked_ds.append(did)
 
-    # 3. Curated Benchmarks + Curated Datasets (strictly bounded to CURATED_DS_MIN_REMAINING_S = 78s -> reserves >=13s for Step 4!)
-    with SCHEDULER.phase_reserve(CURATED_DS_MIN_REMAINING_S):
+    # 3. Curated Benchmarks (nested Hub reserve=35 -> protects Curated/Auto Datasets + Step 5-6!)
+    with SCHEDULER.phase_reserve(CURATED_DS_MIN_REMAINING_S), SCHEDULER.host_request_reserve("huggingface.co", 35):
         bench_cache = load_ttl_cache(BENCH_CACHE_FILE)
 
         def _cached_benchmark(spec):
@@ -5108,6 +6409,8 @@ def main():
                         bench_cache[b["id"]] = b
         save_atomic_json(BENCH_CACHE_FILE, bench_cache)
 
+    # 3b. Curated Datasets (Hub reserve=15 -> protects Step 5-6 HF Papers & Step 6b!)
+    with SCHEDULER.phase_reserve(CURATED_DS_MIN_REMAINING_S), SCHEDULER.host_request_reserve("huggingface.co", 15):
         def _cached_dataset(spec):
             nonlocal curated_cache_dirty
             ck = "d:" + spec["id"]
@@ -5146,8 +6449,8 @@ def main():
         if curated_cache_dirty:
             save_atomic_json(HF_CURATED_CACHE, curated_cache)
 
-    # 4. Auto-discover training datasets + trusted-org new benchmarks (strictly bounded to LEDGER_MIN_REMAINING_S = 65s!)
-    with SCHEDULER.phase_reserve(LEDGER_MIN_REMAINING_S):
+    # 4. Auto-discover training datasets + trusted-org new benchmarks (strictly bounded to LEDGER_MIN_REMAINING_S = 65s & Hub reserve=15!)
+    with SCHEDULER.phase_reserve(LEDGER_MIN_REMAINING_S), SCHEDULER.host_request_reserve("huggingface.co", 15):
         disc_ds, disc_bench = discover_datasets_and_benchmarks(
             {d["id"] for d in datasets},
             {b["id"] for b in benchmarks},

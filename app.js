@@ -97,6 +97,27 @@
   };
   const CODE_TO_BENCH_CAT = { g: 'general', m: 'math_reasoning', c: 'coding', a: 'agent', l: 'longctx_multi', s: 'safety_align' };
   const CODE_TO_ACCESS = { o: 'open', g: 'gated', u: 'unverified' };
+  const CODE_TO_MODEL_ACCESS = Object.assign(Object.create(null), { o: 'open', r: 'research', g: 'gated' });
+
+  function decodeModelAccess(row) {
+    if (!Array.isArray(row)) return 'unknown';
+    // Strict v3.6-r5 legacy compatibility: ONLY exact 18-column rows default to 'open';
+    // truncated rows (<18), non-string codes (e.g. ["o"]), prototype keys ("constructor"), or unknown codes NEVER default to 'open'!
+    if (row.length === 18) return 'open';
+    if (row.length >= 19) {
+      const code = row[18];
+      return typeof code === 'string' && Object.prototype.hasOwnProperty.call(CODE_TO_MODEL_ACCESS, code)
+        ? CODE_TO_MODEL_ACCESS[code]
+        : 'unknown';
+    }
+    return 'unknown';
+  }
+
+  function matchesModelAccess(m, filterMode) {
+    if (!filterMode || filterMode === 'all') return true;
+    if (filterMode === 'open') return m && m.access === 'open';
+    return true;
+  }
   const BRIEF_MAX_VIEWPORT_RATIO = 0.60;
   const HOT_PAGE_SIZE = 5;
   const BACK_TOP_SHOW_Y = 360;
@@ -321,6 +342,8 @@
     RECENT_WINDOW_DAYS,
     resolveTheme,
     safeUrl,
+    decodeModelAccess,
+    matchesModelAccess,
     matchesModelSize,
     sortModels,
     toBjtDayIndex,
@@ -369,6 +392,7 @@
         stages: r[7] || [],
         releaseDate: r[8] || '',
         license: r[9] || '',
+        access: decodeModelAccess(r),
         stepBranches: r[10] || 0,
         stepVerifiedCommits: r[17] || 0,
         hfUrl,
@@ -466,6 +490,7 @@
     ledgerQuery: '',
     modelTier: 'all',
     modelSize: 'all',
+    modelAccess: 'all',
     modelSort: 'benchmark',
     modelSortAutoDate: false,
     prevModelSort: 'benchmark',
@@ -630,6 +655,7 @@
     state.ledgerTab = targetTab;
     state.modelTier = 'all';
     state.modelSize = 'all';
+    state.modelAccess = 'all';
     state.recentWindow.models = 'all';
     state.recentWindow.datasets = 'all';
     state.recentWindow.methods = 'all';
@@ -991,6 +1017,7 @@
   function syncLedgerControls() {
     document.querySelectorAll('[data-model-tier]').forEach(b => b.classList.toggle('active', b.dataset.modelTier === state.modelTier));
     document.querySelectorAll('[data-model-size]').forEach(b => b.classList.toggle('active', b.dataset.modelSize === state.modelSize));
+    document.querySelectorAll('[data-model-access]').forEach(b => b.classList.toggle('active', b.dataset.modelAccess === state.modelAccess));
     document.querySelectorAll('[data-model-sort]').forEach(b => b.classList.toggle('active', b.dataset.modelSort === state.modelSort));
     document.querySelectorAll('[data-ds-use]').forEach(b => b.classList.toggle('active', b.dataset.dsUse === state.dsUse));
     document.querySelectorAll('[data-method-stage]').forEach(b => b.classList.toggle('active', b.dataset.methodStage === state.methodStage));
@@ -1064,6 +1091,7 @@
     const mBase = allModels.filter(m => {
       if (state.modelTier !== 'all' && m.tier !== state.modelTier) return false;
       if (!matchesModelSize(m, state.modelSize)) return false;
+      if (!matchesModelAccess(m, state.modelAccess)) return false;
       return !q || matchesSearchQuery(m._hay || '', q);
     });
     const modelsFiltered = mBase.filter(m => matchesRecentWindow(m.releaseDate, state.recentWindow.models, now));
@@ -1332,6 +1360,13 @@
   document.querySelectorAll('[data-model-size]').forEach(btn => {
     btn.addEventListener('click', () => {
       state.modelSize = btn.dataset.modelSize;
+      syncLedgerControls();
+      renderLedger();
+    });
+  });
+  document.querySelectorAll('[data-model-access]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.modelAccess = btn.dataset.modelAccess;
       syncLedgerControls();
       renderLedger();
     });

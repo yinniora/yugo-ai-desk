@@ -1509,9 +1509,13 @@ def curate(
         why_txt = fallback_zh_why(m)
         meth_origin = "fallback"
         if matched and matched.get("zhTitle"):
-            zh_title = matched["zhTitle"]
-            why_txt = matched.get("why") or why_txt
-            meth_origin = matched.get("curationOrigin", "fallback")
+            ok_m, clean_m, _ = validate_item_curation(
+                m, {"zh_title": matched["zhTitle"], "why": matched.get("why") or why_txt}
+            )
+            if ok_m:
+                zh_title = clean_m["zh_title"]
+                why_txt = clean_m["why"]
+                meth_origin = matched.get("curationOrigin", "fallback")
         else:
             ch = content_hash(m)
             cached = valid_cache.get(ch)

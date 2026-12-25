@@ -20,9 +20,19 @@ SITE_DIR = ROOT / "site"
 
 MAX_RAW_BYTES = 280 * 1024
 MAX_GZIP_BYTES = 75 * 1024
-MAX_BUILD_MODELS = 340
+MAX_BUILD_MODELS = 380
 MAX_BUILD_DATASETS = 110
 MAX_BUILD_BENCHMARKS = 85
+
+from fetch_sources import (
+    ALLOWED_GATED_LICENSES_LOWER,
+    ALLOWED_OPEN_LICENSES_LOWER,
+    ALLOWED_RESEARCH_LICENSES,
+    RESEARCH_OPEN_WEIGHT_ORGS,
+)
+
+MODEL_ACCESS_TO_CODE = {"open": "o", "research": "r", "gated": "g"}
+CODE_TO_MODEL_ACCESS = {"o": "open", "r": "research", "g": "gated"}
 
 STAGE_TO_CODE = {"pretrain": "p", "data": "d", "midtrain": "m", "sft": "s", "rl": "r", "system": "y"}
 BENCH_CAT_TO_CODE = {
@@ -81,6 +91,8 @@ def compact_data(curated):
         hf_url = m["hfUrl"]
         rep_url = "" if m.get("reportUrl") == hf_url else (m.get("reportUrl") or "")
         ckpt_url = m.get("checkpointUrl") or ""
+        access_state = m.get("access") or ("open" if m.get("licenseVerified") else "research")
+        access_code = MODEL_ACCESS_TO_CODE.get(access_state, "o")
         model_rows.append([
             m.get("id", ""),
             m.get("slug", ""),
@@ -100,6 +112,7 @@ def compact_data(curated):
             m.get("arenaRank"),
             m.get("arenaModel", ""),
             m.get("stepVerifiedCommits", 0),
+            access_code,
         ])
 
     dataset_rows = []
@@ -180,14 +193,41 @@ def validate_data(payload, curated=None):
     # Pre-compression provenance gate: enforce verified HF repo, permissive license & weight flags on the exact published slice
     if isinstance(curated, dict):
         for m in _select_models_slice(curated):
+            mid = str(m.get("id") or "")
+            canonical_org = mid.split("/", 1)[0] if "/" in mid else ""
+            m_access = m.get("access") or ("open" if m.get("licenseVerified") is True else "invalid")
+            m_lic = str(m.get("license") or "").strip()
+            if m_access == "open":
+                lic_ok = (
+                    m.get("licenseVerified") is True
+                    and not m.get("researchOpenWeight")
+                    and m_lic.lower() in ALLOWED_OPEN_LICENSES_LOWER
+                )
+            elif m_access == "research":
+                lic_ok = (
+                    m.get("licenseVerified") is False
+                    and m.get("researchOpenWeight") is True
+                    and canonical_org in RESEARCH_OPEN_WEIGHT_ORGS
+                    and m_lic in ALLOWED_RESEARCH_LICENSES
+                )
+            elif m_access == "gated":
+                lic_ok = (
+                    m.get("licenseVerified") is False
+                    and m.get("researchOpenWeight") is True
+                    and canonical_org in RESEARCH_OPEN_WEIGHT_ORGS
+                    and m_lic.lower() in ALLOWED_GATED_LICENSES_LOWER
+                )
+            else:
+                lic_ok = False
             assert (
                 m.get("hfVerified") is True
-                and m.get("licenseVerified") is True
+                and lic_ok
                 and m.get("weightVerified") is True
                 and m.get("provenanceVerified") is True
             ), (
-                f"Pre-compression gate rejected unverified model: {m.get('id')} "
-                f"(hfVerified={m.get('hfVerified')}, licenseVerified={m.get('licenseVerified')}, "
+                f"Pre-compression gate rejected unverified model: {mid} "
+                f"(hfVerified={m.get('hfVerified')}, access={m_access!r}, license={m_lic!r}, "
+                f"licenseVerified={m.get('licenseVerified')}, researchOpenWeight={m.get('researchOpenWeight')}, "
                 f"weightVerified={m.get('weightVerified')}, provenanceVerified={m.get('provenanceVerified')})"
             )
             if m.get("tier") == "step":
@@ -229,11 +269,25 @@ def validate_data(payload, curated=None):
             assert du.scheme == "https" and du.netloc
 
     for row in payload["modelRows"]:
-        # modelRows layout: [0:id, 1:slug, 2:name, 3:org, 4:tier, 5:params, 6:paramB, 7:stages, 8:releaseDate, 9:license, 10:stepBranches, 11:ckptUrl, 12:repUrl, ..., 17:stepVerifiedCommits]
+        # modelRows layout: [0:id, 1:slug, 2:name, 3:org, 4:tier, 5:params, 6:paramB, 7:stages, 8:releaseDate, 9:license, 10:stepBranches, 11:ckptUrl, 12:repUrl, ..., 17:stepVerifiedCommits, 18:accessCode]
+        assert len(row) >= 18, f"Truncated model row: {row}"
         mid, tier_c, lic, step_b, ckpt_url, rep_url = row[0], row[4], row[9], row[10], row[11], row[12]
-        step_v = row[17] if len(row) > 17 else 0
+        step_v = row[17]
+        access_c = row[18] if len(row) >= 19 else "o"
         assert mid and "/" in mid, f"Invalid model id: {mid}"
-        assert lic not in ("", "Open", "未注明", "未核验", "需申请授权", None), f"Unverified/missing model license: {mid} -> {lic}"
+        canonical_org = mid.split("/", 1)[0]
+        lic_str = str(lic or "").strip()
+        assert access_c in CODE_TO_MODEL_ACCESS, f"Invalid model access code on {mid}: {access_c!r}"
+        if access_c == "o":
+            assert lic_str.lower() in ALLOWED_OPEN_LICENSES_LOWER, f"Unverified/invalid open model license: {mid} -> {lic!r}"
+        elif access_c == "r":
+            assert canonical_org in RESEARCH_OPEN_WEIGHT_ORGS and lic_str in ALLOWED_RESEARCH_LICENSES, (
+                f"Unverified/invalid research model license: {mid} -> {lic!r}"
+            )
+        elif access_c == "g":
+            assert canonical_org in RESEARCH_OPEN_WEIGHT_ORGS and lic_str.lower() in ALLOWED_GATED_LICENSES_LOWER, (
+                f"Unverified/invalid gated model license: {mid} -> {lic!r}"
+            )
         if tier_c == "1":
             assert int(step_b or 0) >= 5 and int(step_v or 0) >= 2, f"Unverified step row leaked: {mid} (branches={step_b}, verified={step_v})"
         for f in (ckpt_url, rep_url):
@@ -291,17 +345,8 @@ def validate_data(payload, curated=None):
             assert u.scheme == "https" and u.netloc, f"Unsafe benchmark url: {rep_url}"
 
 
-def main():
-    curated = json.loads(CURATED_FILE.read_text(encoding="utf-8"))
-    payload = compact_data(curated)
-    validate_data(payload, curated=curated)
-
-    # Content hash excludes generatedAt timestamp so unchanged content skips redundant git commits
-    stable_payload = {k: v for k, v in payload.items() if k not in ("generatedAt", "generatedAtBJT")}
-    content_sha = hashlib.sha256(
-        json.dumps(stable_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:12]
-
+def render_html(payload, content_sha):
+    """Render the complete single-file HTML bundle from a validated compact payload and content SHA."""
     html = (ROOT / "template.html").read_text(encoding="utf-8")
     css_raw = (ROOT / "styles.css").read_text(encoding="utf-8")
     css = re.sub(r"/\*[\s\S]*?\*/", "", css_raw)
@@ -320,8 +365,23 @@ def main():
     html = html.replace("/* INLINE:styles.css */", css)
     html = html.replace("<!-- INLINE:DATA_JSON -->", f'<script type="application/json" id="yugo-data">{encoded}</script>')
     html = html.replace("<!-- INLINE:app.js -->", f"<script>\n{js}\n</script>")
-
     assert "<!-- INLINE:" not in html and "/* INLINE:" not in html
+    return html
+
+
+def main():
+    curated = json.loads(CURATED_FILE.read_text(encoding="utf-8"))
+    payload = compact_data(curated)
+    validate_data(payload, curated=curated)
+
+    # Content hash excludes generatedAt timestamp so unchanged content skips redundant git commits
+    stable_payload = {k: v for k, v in payload.items() if k not in ("generatedAt", "generatedAtBJT")}
+    content_sha = hashlib.sha256(
+        json.dumps(stable_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+
+    html = render_html(payload, content_sha)
+
     assert "rss2json" not in html, "Browser must not call rss2json"
     assert "mymemory" not in html.lower(), "Browser must not call translation APIs"
     assert "yugo.clicks" not in html, "No click telemetry bloat in v3"

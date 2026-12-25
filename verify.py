@@ -394,9 +394,11 @@ assert fs.has_verified_weight_evidence({"safetensors": {"parameters": {"BF16": 1
 assert fs.admit_discovered_model({**_base_m, "id": "ornith-ai/Ornith-1.0-35B", "likes": 400, "tags": ["license:apache-2.0"], "cardData": {"base_model": "Qwen/Qwen3-32B"}}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23") == (False, "third_party_finetune")
 assert fs.admit_discovered_model({**_base_m, "id": "ornith-ai/Ornith-1.0-35B", "likes": 400, "tags": ["license:apache-2.0"], "cardData": {"base_model": ["google/gemma-3-27b"]}}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23") == (False, "third_party_finetune")
 for _ex_kw in ({}, {"verified_step": True}, {"companion_of_verified_step": True}, {"arena_matched": True}):
-    assert fs.admit_discovered_model({**_base_m, "id": "allenai/Example-7B", "likes": 400, "tags": ["license:apache-2.0"], "cardData": {"base_model": "Qwen/X"}}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "third_party_finetune"), f"Cross-org bypass with {_ex_kw}!"
+    # Trusted post-train org MUST STILL fail closed on list-only (missing_v2_evidence) AND unknown/unverified parent (unverified_parent_license) across ALL 4 paths!
+    assert fs.admit_discovered_model({**_base_m, "id": "allenai/Example-7B", "likes": 400, "tags": ["license:apache-2.0"], "cardData": {"base_model": "Qwen/X"}}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "missing_v2_evidence"), f"List-only cross-org bypass with {_ex_kw}!"
+    assert fs.admit_discovered_model({**_base_m, "id": "allenai/Example-7B", "likes": 400, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION, "tags": ["license:apache-2.0"], "cardData": {"base_model": "Qwen/X"}}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "unverified_parent_license"), f"Unverified parent bypass with {_ex_kw}!"
     # v3.5-r8 B1 probes: padded whitespace tags & uppercase BASE_MODEL:ADAPTER tags MUST fail closed on ALL 4 paths!
-    assert fs.admit_discovered_model({**_base_m, "id": "allenai/PadTag-7B", "likes": 400, "tags": ["license:mit", " base_model:finetune:other/X "]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "third_party_finetune"), f"Padded cross-org tag bypassed with {_ex_kw}!"
+    assert fs.admit_discovered_model({**_base_m, "id": "allenai/PadTag-7B", "likes": 400, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION, "tags": ["license:mit", " base_model:finetune:other/X "]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "unverified_parent_license"), f"Padded cross-org tag bypassed with {_ex_kw}!"
     assert fs.admit_discovered_model({**_base_m, "id": "allenai/UpperAdp-7B", "likes": 400, "tags": ["license:mit", "BASE_MODEL:ADAPTER:other/X"]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23", **_ex_kw) == (False, "hard_rejected_tag"), f"Uppercase adapter tag bypassed with {_ex_kw}!"
 # B1 curated parity: enrich_model MUST share provenance check (cross-org curated model gets provenanceVerified=False & definitiveReject=True!)
 with mock.patch.object(fs, "fetch_json", return_value={"id": "PrimeIntellect/INTELLECT-4", "gated": False, "private": False, "tags": ["license:mit", "base_model:finetune:deepseek-ai/DeepSeek-V4-Flash-Base"], "safetensors": {"total": 32_000_000_000}}):
@@ -412,8 +414,9 @@ assert _merged_auth["gated"] is True and _merged_auth["tags"] == ["license:other
 with mock.patch.object(fs, "fetch_json", return_value={"id": "zai-org/GLM-5.3", "gated": False, "private": False, "tags": ["license:other"], "cardData": {"license": "other", "license_name": "glm-5.3"}}):
     _em = fs.enrich_model({"id": "zai-org/GLM-5.3", "name": "GLM-5.3", "org": "Z.ai", "tier": "stage", "params": "MoE", "stages": ["RL"], "reportUrl": "https://huggingface.co/zai-org/GLM-5.3", "reportLabel": "HF Card", "licenseFallback": "MIT"}, [])
     assert _em["licenseVerified"] is False and _em["license"] != "MIT", f"Fabricated MIT on license:other: {_em}"
-# Cross-org post-training derivative is rejected universally in auto-discovery (curated PrimeIntellect/INTELLECT-4 remains in CURATED_MODELS)
-assert fs.admit_discovered_model({**_base_m, "id": "PrimeIntellect/INTELLECT-4", "likes": 216, "tags": ["license:mit", "base_model:finetune:deepseek-ai/DeepSeek-V4-Flash-Base"]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23") == (False, "third_party_finetune")
+# Trusted post-training cross-org derivative without v2 manifest evidence / unverified parent MUST fail closed
+assert fs.admit_discovered_model({**_base_m, "id": "PrimeIntellect/INTELLECT-4", "likes": 216, "tags": ["license:mit", "base_model:finetune:deepseek-ai/DeepSeek-V4-Flash-Base"]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23") == (False, "missing_v2_evidence")
+assert fs.admit_discovered_model({**_base_m, "id": "PrimeIntellect/INTELLECT-4", "likes": 216, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION, "tags": ["license:mit", "base_model:finetune:deepseek-ai/DeepSeek-V4-Flash-Base"]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23") == (False, "unverified_parent_license")
 # Official same-org RL derivative MUST be admitted
 assert fs.admit_discovered_model({**_base_m, "id": "deepseek-ai/DeepSeek-V4-RL", "likes": 120, "tags": ["license:mit", "base_model:finetune:deepseek-ai/DeepSeek-V4-Base"]}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-23")[0] is True
 
@@ -518,7 +521,7 @@ try:
     _neg_bt = {}
     with mock.patch.object(fs, "fetch_json", side_effect=urllib.error.HTTPError("https://hf.co", 403, "Forbidden", {}, None)):
         fs.warm_transparent_suite_seeds({}, _neg_bt, {"used": 0, "limit": 12}, fs.time.time())
-    assert _neg_bt["m:domyn/domyn-edge-base"]["status"] == "private_or_gated"
+    assert _neg_bt["m:domyn/domyn-edge-base"]["status"] == "private"
     _pos_domyn_list = [{**_base_m, "id": "domyn/Domyn-Edge-Base", "likes": 500, "downloads": 50000, "tags": ["license:apache-2.0"]}]
     with mock.patch.object(fs, "load_ttl_cache", return_value={}), \
          mock.patch.object(fs, "save_atomic_json"), \
@@ -653,22 +656,23 @@ try:
         fs.discover_datasets_and_benchmarks(set(), set(), linked_datasets=_lk_12)
     assert _exp_calls["n"] == 8 and _exp_saved["n"] == 1, f"Expired linked cache quota/persist failed: calls={_exp_calls['n']} saved={_exp_saved['n']}"
 
-    # Finding #9: 19 eligible cached step proofs belonging to domyn MUST be capped at MAX_AUTO_MODELS_PER_ORG (18)!
+    # Finding #9: (MAX_AUTO_MODELS_PER_ORG + 1) eligible cached step proofs belonging to domyn MUST be capped at MAX_AUTO_MODELS_PER_ORG (24)!
     _now_19 = fs.time.time()
+    _domyn_n = fs.MAX_AUTO_MODELS_PER_ORG + 1
     _domyn_19_models = [
         {**_base_m, "id": f"domyn/StepSuite-{i:02d}-Base", "likes": 100 - i, "downloads": 5000, "tags": ["license:apache-2.0"]}
-        for i in range(19)
+        for i in range(_domyn_n)
     ]
     _domyn_19_sc = {
         f"domyn/stepsuite-{i:02d}-base-checkpoints": {"ts": _now_19, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "status": "ok", "verified": True, "candidateStepCommits": 10, "verifiedStepCommits": 2, "checkpointUrl": f"https://huggingface.co/domyn/StepSuite-{i:02d}-Base-checkpoints"}
-        for i in range(19)
+        for i in range(_domyn_n)
     }
     with mock.patch.object(fs, "load_ttl_cache", return_value={}), \
          mock.patch.object(fs, "save_atomic_json"), \
          mock.patch.object(fs, "fetch_json", side_effect=lambda u, **kw: _domyn_19_models if "sort=trendingScore" in u else ([] if "?" in u else (_ for _ in ()).throw(urllib.error.HTTPError(u, 404, "NF", {}, None)))):
         _cap19 = fs.discover_trending_models(set(), [], step_cache=_domyn_19_sc, seeded_step_budget={"used": 0, "limit": 12})
         _domyn_admitted = [m for m in _cap19 if m["org"].lower() == "domyn"]
-        assert len(_domyn_admitted) == fs.MAX_AUTO_MODELS_PER_ORG, f"Per-org 18 cap waived for step suites: got {len(_domyn_admitted)}"
+        assert len(_domyn_admitted) == fs.MAX_AUTO_MODELS_PER_ORG, f"Per-org cap waived for step suites: got {len(_domyn_admitted)}"
 
     # (3) Cold-cache deterministic Domyn 3-piece end-to-end test (curated quota exhausted, Base/SFT/Dataset absent from ranked lists, Teacher-* excluded, cap stress!)
     _domyn_base_det = {
@@ -1042,8 +1046,8 @@ for _bad_label, _bad_payload, _bad_cur in [
         if "build.validate_data failed to block" in str(_ae):
             raise
 # >MAX_BUILD_MODELS slice alignment: unverified model sorted into published top-N MUST be blocked by validate_data!
-_over_cap = [{"id": f"org/m{i}", "hfVerified": True, "licenseVerified": True, "weightVerified": True, "provenanceVerified": True, "releaseDate": "2025-01-01", "arenaElo": None} for i in range(bld.MAX_BUILD_MODELS)]
-_over_cap.append({"id": "org/bad_extra", "hfVerified": True, "licenseVerified": True, "weightVerified": False, "provenanceVerified": True, "releaseDate": "2026-12-23", "arenaElo": 1500})
+_over_cap = [{"id": f"org/m{i}", "hfVerified": True, "license": "MIT", "access": "open", "licenseVerified": True, "weightVerified": True, "provenanceVerified": True, "releaseDate": "2025-01-01", "arenaElo": None} for i in range(bld.MAX_BUILD_MODELS)]
+_over_cap.append({"id": "org/bad_extra", "hfVerified": True, "license": "MIT", "access": "open", "licenseVerified": True, "weightVerified": False, "provenanceVerified": True, "releaseDate": "2026-12-23", "arenaElo": 1500})
 try:
     bld.validate_data({"stream": _min_stream, "hotTopics": [], "modelRows": [_good_m_row], "datasetRows": [], "methodRows": [], "benchmarkRows": []}, curated={"models": _over_cap, "datasets": [], "benchmarks": []})
     raise AssertionError("build.validate_data missed unverified extra model sorted into published top-N!")
@@ -1121,6 +1125,710 @@ with tempfile.TemporaryDirectory(prefix="yugo-paper-ds-") as ptd, \
          "methodRows": [], "benchmarkRows": []},
         curated={"models": [], "datasets": [_p_by_id["hfpengmi0041/CoLES"]], "benchmarks": []},
     )
+
+# ==================== 4b-4c. v3.6-r5 REGRESSION SUITE (LICENSE/ACCESS, CROSS-ORG v2, FROZEN REPLAY, REDIRECT/SUBCAP BUDGETS, CHANNEL D, OLMo-2, 380-MODEL RENDER) ====================
+import time as _t36
+time = _t36
+# 1. Unified license & access classification + conflict rejection + curated/detail response-ID verification
+_mob_r2 = {
+    "id": "facebook/MobileLLM-R2-2.5B", "pipeline_tag": "text-generation", "createdAt": "2026-11-22T00:00:00Z",
+    "likes": 28, "downloads": 302, "gated": "manual", "private": False,
+    "tags": ["license:fair-noncommercial-research-license", "arxiv:2611.39870"],
+    "cardData": {"license": "fair-noncommercial-research-license"},
+    "safetensors": {"total": 2_490_000_000},
+}
+assert fs.classify_model_license_access(_mob_r2) == ("FAIR 非商用研究 · 需申请", "gated", False, True)
+assert fs.admit_discovered_model(_mob_r2, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (True, "ok")
+# Gated permissive model on allowlisted lab keeps exact license + gating separate
+assert fs.classify_model_license_access({**_mob_r2, "id": "facebook/Perm-3B", "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}}) == ("Apache 2.0 · 需申请", "gated", False, True)
+# Conflicting permissive declarations (tags=mit vs cardData=apache-2.0) MUST be rejected!
+assert fs.classify_model_license_access({"id": "Qwen/Conflict-3B", "tags": ["license:mit"], "cardData": {"license": "apache-2.0"}}) == ("", "rejected", False, False)
+assert fs.classify_model_license_access({"id": "Qwen/Conflict-3B", "tags": ["license:mit", "license:apache-2.0"], "cardData": {}}) == ("", "rejected", False, False)
+# Conflicting research license identifiers sharing the same Chinese display group MUST be rejected BEFORE display mapping!
+assert fs.classify_model_license_access({"id": "meta-llama/Example-3B", "tags": ["license:llama3.1"], "cardData": {"license": "llama3.1", "license_name": "llama3.2"}}) == ("", "rejected", False, False)
+assert fs.classify_model_license_access({"id": "google/Example-3B", "tags": ["license:cc-by-nc-4.0"], "cardData": {"license": "cc-by-nc-4.0", "license_name": "cc-by-nc-sa-4.0"}}) == ("", "rejected", False, False)
+# license:other paired with non-special research name ("gemma") MUST be rejected!
+assert fs.classify_model_license_access({**_mob_r2, "id": "google/OtherGemma-3B", "tags": ["license:other"], "cardData": {"license": "other", "license_name": "gemma"}}) == ("", "rejected", False, False)
+# license:other paired with approved special name ("amd-instella") on allowlisted org passes
+assert fs.classify_model_license_access({**_mob_r2, "id": "amd/Instella-3B", "gated": False, "tags": ["license:other"], "cardData": {"license": "other", "license_name": "amd-instella"}}) == ("AMD 研究协议", "research", False, True)
+# Bare license:other without recognized license_name MUST be rejected even on facebook
+assert fs.classify_model_license_access({**_mob_r2, "tags": ["license:other"], "cardData": {"license": "other"}}) == ("", "rejected", False, False)
+# Non-allowlisted org MUST be rejected on research/gated licenses
+assert fs.classify_model_license_access({**_mob_r2, "id": "randomorg/MobileLLM-Clone-2.5B"}) == ("", "rejected", False, False)
+# Curated enrich_model MUST reject mismatched Hub response ID (e.g. XiaomiMiMo query returning facebook/Delta-3B)!
+with mock.patch.object(fs, "fetch_json", return_value={"id": "facebook/Delta-3B", "gated": False, "private": False, "tags": ["license:mit"], "cardData": {"license": "mit"}, "safetensors": {"total": 3_000_000_000}}):
+    _mm_rec = fs.enrich_model({"id": "XiaomiMiMo/MiMo-Test-7B", "name": "MiMo-Test", "org": "XiaomiMiMo", "tier": "stage", "params": "7B", "stages": ["Base"], "reportUrl": "https://huggingface.co/XiaomiMiMo/MiMo-Test-7B", "reportLabel": "HF Card"}, [])
+    assert _mm_rec["hfVerified"] is False and _mm_rec["licenseVerified"] is False and _mm_rec["definitiveReject"] is True
+# openmdw-1.1 MUST pass both classify_model_license_access and build.validate_data!
+_openmdw_m = {
+    "id": "ibm-granite/Granite-OpenMDW-7B", "pipeline_tag": "text-generation", "createdAt": "2026-12-01T00:00:00Z",
+    "likes": 50, "downloads": 5000, "gated": False, "private": False,
+    "tags": ["license:openmdw-1.1"], "cardData": {"license": "openmdw-1.1"}, "safetensors": {"total": 7_000_000_000},
+}
+assert fs.classify_model_license_access(_openmdw_m) == ("openmdw-1.1", "open", True, False)
+_openmdw_row = ["ibm-granite/Granite-OpenMDW-7B", "m-granite", "Granite-OpenMDW-7B", "ibm-granite", "0", "7B", 7.0, ["Base"], "2026-12-01", "openmdw-1.1", 0, "", "", "HF Card", None, None, "", 0, "o"]
+bld.validate_data({"stream": _min_stream, "hotTopics": [], "modelRows": [_openmdw_row], "datasetRows": [], "methodRows": [], "benchmarkRows": []})
+# Fabricated license on allowlisted gated row MUST be rejected by build.validate_data!
+_fab_row = ["facebook/MobileLLM-R2-2.5B", "m-mob", "MobileLLM-R2-2.5B", "facebook", "0", "2.5B", 2.5, ["Base"], "2026-11-22", "fabricated", 0, "", "", "HF Card", None, None, "", 0, "g"]
+try:
+    bld.validate_data({"stream": _min_stream, "hotTopics": [], "modelRows": [_fab_row], "datasetRows": [], "methodRows": [], "benchmarkRows": []})
+    raise AssertionError("build.validate_data accepted fabricated gated license!")
+except AssertionError as _fe:
+    if "accepted fabricated" in str(_fe):
+        raise
+# _fetch_authoritative_model_detail rejects mismatched response ID, preserves public gated metadata as status='ok',
+# and ONLY stamps evidenceVersion=2 when siblings is actually present as a list!
+with mock.patch.object(fs, "fetch_json", return_value={"id": "other/Redirected-7B", "gated": False, "private": False}):
+    assert fs._fetch_authoritative_model_detail("facebook/MobileLLM-R2-2.5B", {}, time.time()) == (None, "not_found")
+with mock.patch.object(fs, "fetch_json", return_value={**_mob_r2, "siblings": [{"rfilename": "model.safetensors", "size": 5_000_000_000}]}):
+    _mob_det, _mob_st = fs._fetch_authoritative_model_detail("facebook/MobileLLM-R2-2.5B", {}, time.time())
+    assert _mob_st == "ok" and _mob_det["gated"] is True and _mob_det["evidenceVersion"] == fs.DETAIL_EVIDENCE_VERSION and _mob_det["hasDisqualifyingFile"] is False
+with mock.patch.object(fs, "fetch_json", return_value={k: v for k, v in _mob_r2.items() if k != "siblings"}):
+    _nosib_det, _nosib_st = fs._fetch_authoritative_model_detail("facebook/MobileLLM-R2-2.5B", {}, time.time())
+    assert _nosib_st == "ok" and _nosib_det["evidenceVersion"] == 1, f"Missing siblings wrongly stamped v3: {_nosib_det}"
+
+# 2. Cross-org provenance: reject fake 2MB Gemma, qwen-research parent, spoofed list-only, stale v2 cache, missing siblings, AND lora/quant/gptq filenames!
+_fake_2mb = {
+    "id": "fake/Research-SFT-7B", "pipeline_tag": "text-generation", "createdAt": "2026-12-20T00:00:00Z",
+    "likes": 200, "downloads": 10_000, "gated": False, "private": False, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION,
+    "tags": ["license:mit", "arxiv:2612.00001", "base_model:finetune:google/gemma-2-9b"],
+    "cardData": {"license": "mit", "base_model": "google/gemma-2-9b"},
+    "siblings": [{"rfilename": "model.safetensors", "size": 2_000_000}],
+}
+assert fs.admit_discovered_model(_fake_2mb, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25")[0] is False
+# Even with 7B weights & authoritative manifest evidence, qwen-research parent Qwen/Qwen2.5-3B-Instruct MUST fail unverified_parent_license!
+_qwen_res_parent = {
+    "id": "agentica-org/BadParent-3B", "pipeline_tag": "text-generation", "createdAt": "2026-12-20T00:00:00Z",
+    "likes": 300, "downloads": 20_000, "gated": False, "private": False, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION,
+    "tags": ["license:mit", "base_model:finetune:Qwen/Qwen2.5-3B-Instruct"],
+    "cardData": {"license": "mit", "base_model": "Qwen/Qwen2.5-3B-Instruct"},
+    "safetensors": {"total": 3_000_000_000},
+}
+assert fs.admit_discovered_model(_qwen_res_parent, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (False, "unverified_parent_license")
+# List-only cross-org record & legacy v2 cache record (with siblings=[]) MUST be rejected fail-closed and trigger refresh!
+_mopd_base = {
+    "id": "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-Final", "pipeline_tag": "text-generation", "createdAt": "2026-08-18T00:00:00Z",
+    "likes": 5, "downloads": 200, "gated": False, "private": False,
+    "tags": ["license:apache-2.0", "base_model:finetune:HuggingFaceTB/SmolLM3-3B-Base"],
+    "cardData": {"license": "apache-2.0", "base_model": "HuggingFaceTB/SmolLM3-3B-Base"},
+    "safetensors": {"total": 3_000_000_000},
+}
+assert fs.admit_discovered_model(_mopd_base, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (False, "missing_v2_evidence")
+assert fs.admit_discovered_model({**_mopd_base, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (False, "missing_v2_evidence")
+assert fs.admit_discovered_model({**_mopd_base, "_authoritative": True, "evidenceVersion": 2, "siblings": []}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (False, "missing_v2_evidence")
+# Stale v2 cache with siblings=[] MUST trigger live refresh when require_v2=True!
+_stale_v2_cache = {"m:" + _mopd_base["id"].lower(): {"ts": time.time(), "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "status": "ok", "data": {**_mopd_base, "evidenceVersion": 2, "siblings": []}}}
+with mock.patch.object(fs, "fetch_json", return_value={**_mopd_base, "siblings": []}) as _m_stale_v2:
+    _sv2_det, _sv2_st = fs._fetch_authoritative_model_detail(_mopd_base["id"], _stale_v2_cache, time.time(), require_v2=True)
+    assert _m_stale_v2.call_count == 1 and _sv2_st == "ok" and _sv2_det["evidenceVersion"] == 1
+# With authoritative v3 manifest evidence + verified permissive SmolLM3-3B-Base parent -> ADMITTED!
+assert fs.admit_discovered_model({**_mopd_base, "_authoritative": True, "evidenceVersion": fs.DETAIL_EVIDENCE_VERSION}, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (True, "ok")
+# Full-manifest scan catches adapter_config.json AND lora/model-lora/model-quant/model-gptq safetensors BEFORE compacting!
+for _bad_fn in ("adapter_config.json", "lora.safetensors", "model-lora.safetensors", "model-quant.safetensors", "model-gptq.safetensors"):
+    with mock.patch.object(fs, "fetch_json", return_value={**_mopd_base, "siblings": [{"rfilename": "model.safetensors", "size": 3_000_000_000}, {"rfilename": _bad_fn, "size": 50_000_000}]}):
+        _adp_det, _adp_st = fs._fetch_authoritative_model_detail(_mopd_base["id"], {}, time.time(), require_v2=True)
+        assert _adp_st == "ok" and _adp_det["hasDisqualifyingFile"] is True, f"Missed disqualifying filename: {_bad_fn}"
+        assert fs.admit_discovered_model(_adp_det, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25") == (False, "disqualifying_file")
+# Malformed siblings (string list, [None], non-iterable int=1) MUST NOT crash or get evidenceVersion=2, and MUST fail admission!
+for _bad_sibs in (["adapter_config.json"], [None], 1):
+    with mock.patch.object(fs, "fetch_json", return_value={**_mopd_base, "siblings": _bad_sibs}):
+        _mal_det, _mal_st = fs._fetch_authoritative_model_detail(_mopd_base["id"], {}, time.time(), require_v2=True)
+        assert _mal_st == "ok" and _mal_det["evidenceVersion"] == 1, f"Malformed siblings {_bad_sibs!r} wrongly got v2: {_mal_det}"
+        assert fs.admit_discovered_model(_mal_det, set(), set(fs.TRACKED_MODEL_ORGS), fs.TRUSTED_POSTTRAIN_ORGS, {}, "2026-11-25")[0] is False, f"Malformed siblings {_bad_sibs!r} admitted!"
+
+# 3. Full competing-candidate frozen replay exercising ALL caps (org=24, auto=320, build=380), step suites (Domyn + curated),
+#    duplicate reviewed/trusted Open-MOPD alongside OLMo-2 2.97GB .bin, Qwen3-1.7B at #33 downloads, 13 Google multimodal, & MobileLLM!
+with tempfile.TemporaryDirectory(prefix="yugo-replay-") as rptd:
+    _rp = Path(rptd)
+    _now_rp = time.time()
+    # 30 competing Qwen models (22 newer/higher-liked + 8 older/lower-liked) so Qwen hits per-org cap 24 AND Qwen3-1.7B competes!
+    _qwen_comp = [
+        {"id": f"Qwen/Qwen3-Comp-{i:02d}-7B", "pipeline_tag": "text-generation",
+         "createdAt": "2026-12-10T00:00:00Z" if i < 22 else "2025-04-20T00:00:00Z",
+         "likes": (1200 - i * 10) if i < 22 else (500 - i * 5), "downloads": 50_000, "gated": False, "private": False,
+         "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 7_000_000_000}}
+        for i in range(30)
+    ]
+    _qwen_17b = {
+        "id": "Qwen/Qwen3-1.7B", "pipeline_tag": "text-generation", "createdAt": "2025-04-27T00:00:00Z",
+        "likes": 648, "downloads": 1_760_916, "gated": False, "private": False,
+        "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 1_720_000_000},
+    }
+    # 32 higher-download non-Qwen models ahead of Qwen3-1.7B at position #33 (index 32)
+    _dl_leaders = [
+        {"id": f"allenai/DL-Lead-{i:02d}-7B", "pipeline_tag": "text-generation", "createdAt": "2026-10-01T00:00:00Z",
+         "likes": 200 + i, "downloads": 3_000_000 - i * 10_000, "gated": False, "private": False,
+         "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 7_000_000_000}}
+        for i in range(32)
+    ]
+    _google_mm = [
+        {"id": f"google/gemma-4-mm-{i}-4b", "pipeline_tag": "image-text-to-text", "createdAt": "2026-12-15T00:00:00Z",
+         "likes": 300 - i * 5, "downloads": 20_000, "gated": False, "private": False,
+         "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 4_000_000_000}}
+        for i in range(13)
+    ]
+    _olmo_2_sft = {
+        "id": "allenai/OLMo-2-0425-1B-SFT", "pipeline_tag": "text-generation", "createdAt": "2026-12-18T00:00:00Z",
+        "likes": 450, "downloads": 26_000, "gated": False, "private": False,
+        "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"},
+        "siblings": [{"rfilename": "pytorch_model.bin", "size": 2_970_000_000}],
+    }
+    _domyn_base = {
+        "id": "domyn/Domyn-Edge-Base", "pipeline_tag": "text-generation", "createdAt": "2026-12-01T00:00:00Z",
+        "likes": 40, "downloads": 2_000, "gated": False, "private": False,
+        "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"},
+        "siblings": [{"rfilename": "model.safetensors", "size": 4_000_000_000}], "safetensors": {"total": 2_000_000_000},
+    }
+    _domyn_sft = {
+        "id": "domyn/Domyn-Edge-SFT", "pipeline_tag": "text-generation", "createdAt": "2026-12-01T00:00:00Z",
+        "likes": 35, "downloads": 1_500, "gated": False, "private": False,
+        "tags": ["license:apache-2.0", "base_model:finetune:domyn/Domyn-Edge-Base"],
+        "cardData": {"license": "apache-2.0", "base_model": "domyn/Domyn-Edge-Base"},
+        "siblings": [{"rfilename": "model.safetensors", "size": 4_000_000_000}], "safetensors": {"total": 2_000_000_000},
+    }
+    _replay_cache = {
+        "Qwen": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": _qwen_comp[:25]},
+        "Qwen:tg:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": _qwen_comp[5:]},
+        "Qwen:tgnew:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        "google": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": _google_mm},
+        "google:tg:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        "google:tgnew:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        "allenai": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": [{k: v for k, v in _olmo_2_sft.items() if k != "siblings"}]},
+        "allenai:tg:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        "allenai:tgnew:v5": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        # Include Open-MOPD as a list row TOO (so it appears TWICE in cross_org_refresh_cands: priority 0 + priority 1 -> tests duplicate-continue fix!)
+        "BytedTsinghua-SIA": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": [_mopd_base]},
+        "BytedTsinghua-SIA:new": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []},
+        "global:textgen_downloads": {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": _dl_leaders + [_qwen_17b]},
+    }
+    # Add 320 competing models across 16 tracked orgs (10 recent 2026 + 10 older 2025 per org) so Qwen cap 24, auto cap 320 & build cap 380 are ALL exercised!
+    _filler_orgs = ["deepseek-ai", "moonshotai", "zai-org", "XiaomiMiMo", "MiniMaxAI", "stepfun-ai", "nvidia", "mistralai", "tencent", "openbmb", "ByteDance-Seed", "internlm", "inclusionAI", "meituan-longcat", "HuggingFaceTB", "EleutherAI"]
+    for _fo in _filler_orgs:
+        _replay_cache[_fo] = {
+            "ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION,
+            "rows": [
+                {"id": f"{_fo}/CompModel-{j:02d}-7B", "pipeline_tag": "text-generation",
+                 "createdAt": "2026-08-01T00:00:00Z" if j < 10 else "2025-03-01T00:00:00Z",
+                 "likes": (180 - j) if j < 10 else (200 - j), "downloads": 8_000, "gated": False, "private": False,
+                 "tags": ["license:apache-2.0"], "cardData": {"license": "apache-2.0"}, "safetensors": {"total": 7_000_000_000}}
+                for j in range(20)
+            ],
+        }
+    for _o in set(fs.TRACKED_MODEL_ORGS) | set(fs.TRUSTED_POSTTRAIN_ORGS):
+        _replay_cache.setdefault(_o, {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []})
+        _replay_cache.setdefault(f"{_o}:tg:v5", {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []})
+        _replay_cache.setdefault(f"{_o}:tgnew:v5", {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []})
+        _replay_cache.setdefault(f"{_o}:new", {"ts": _now_rp, "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "rows": []})
+    (_rp / "likes.json").write_text(json.dumps(_replay_cache), encoding="utf-8")
+    _domyn_refs = {"branches": [{"name": f"step-{s}", "targetCommit": f"sha{s:04d}"} for s in range(1000, 7000, 1000)], "tags": []}
+    def _replay_fetch(u, **kw):
+        if "/api/models/domyn/Domyn-Edge-Base-checkpoints/refs" in u:
+            return _domyn_refs
+        if "/api/models/domyn/Domyn-Edge-Base-checkpoints/tree/sha1000" in u:
+            return [{"path": "config.json", "size": 1000}, {"path": "model.safetensors", "size": 4_000_000_000, "lfs": {"oid": "oid-step-1000"}}]
+        if "/api/models/domyn/Domyn-Edge-Base-checkpoints/tree/sha6000" in u:
+            return [{"path": "config.json", "size": 1000}, {"path": "model.safetensors", "size": 4_000_000_000, "lfs": {"oid": "oid-step-6000"}}]
+        if "/api/models/domyn/Domyn-Edge-Base?" in u:
+            return _domyn_base
+        if "/api/models/domyn/Domyn-Edge-SFT?" in u:
+            return _domyn_sft
+        if "/api/models/allenai/OLMo-2-0425-1B-SFT?" in u:
+            return _olmo_2_sft
+        if "/api/models/BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-Final?" in u:
+            return {**_mopd_base, "siblings": [{"rfilename": "model.safetensors", "size": 3_000_000_000}]}
+        if "/api/models/facebook/MobileLLM-R2-2.5B?" in u:
+            return {**_mob_r2, "siblings": [{"rfilename": "model.safetensors", "size": 4_980_000_000}]}
+        if "/api/models?" in u:
+            return []
+        raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+    with mock.patch.object(fs, "HF_MODEL_LIKES_CACHE", _rp / "likes.json"), \
+         mock.patch.object(fs, "HF_BACKTRACE_CACHE", _rp / "bt.json"), \
+         mock.patch.object(fs, "HF_STEP_SUITES_CACHE", _rp / "st.json"), \
+         mock.patch.object(fs, "HF_ARENA_SEED_CACHE", _rp / "ar.json"), \
+         mock.patch.object(fs, "fetch_json", side_effect=_replay_fetch), \
+         mock.patch.object(fs, "fetch_bytes", return_value=b'{"model_type":"llama","architectures":["LlamaForCausalLM"]}'):
+        _rp_models = fs.discover_trending_models(
+            set(), [],
+            paper_model_nominations={"facebook/mobilellm-r2-2.5b": {"id": "facebook/MobileLLM-R2-2.5B", "title": "MobileLLM-R2: Efficient Agentic Reasoning", "arxivId": "2611.39870", "date": "2026-11-30"}},
+        )
+    assert len(_rp_models) == fs.MAX_AUTO_MODELS_TOTAL, f"Auto cap not exercised: {len(_rp_models)} != {fs.MAX_AUTO_MODELS_TOTAL}"
+    assert sum(1 for m in _rp_models if m["id"].startswith("Qwen/")) == fs.MAX_AUTO_MODELS_PER_ORG, "Per-org cap 24 not exercised on Qwen!"
+    # Combine with 70 curated models (including 2 verified step models) -> 390 total entering build._select_models_slice (cap 380!)
+    _rp_curated = [
+        {"id": f"allenai/Curated-Step-{i}-7B" if i < 2 else f"curatedorg/Curated-Model-{i}-7B",
+         "slug": f"m-cur-{i}", "name": f"Curated-{i}", "org": "allenai" if i < 2 else "curatedorg",
+         "tier": "step" if i < 2 else "stage", "params": "7B", "paramB": 7.0,
+         "stages": ["Pretrain(步长)"] if i < 2 else ["Base"], "releaseDate": "2026-12-12",
+         "license": "Apache 2.0", "access": "open", "licenseVerified": True, "researchOpenWeight": False,
+         "weightVerified": True, "provenanceVerified": True, "hfVerified": True,
+         "stepBranches": 10 if i < 2 else 0, "stepVerifiedCommits": 2 if i < 2 else 0,
+         "checkpointUrl": f"https://huggingface.co/allenai/Curated-Step-{i}-7B/tree/step-1000" if i < 2 else "",
+         "hfUrl": f"https://huggingface.co/curatedorg/Curated-Model-{i}-7B", "reportUrl": "https://huggingface.co/curatedorg/Curated-Model-0-7B", "reportLabel": "HF Card",
+         "arenaElo": 1400.0 - i if i < 20 else None, "arenaRank": i + 1 if i < 20 else None, "arenaModel": f"cur-{i}" if i < 20 else ""}
+        for i in range(70)
+    ]
+    _rp_pub = bld._select_models_slice({"models": _rp_curated + _rp_models})
+    assert len(_rp_pub) == bld.MAX_BUILD_MODELS, f"Build cap 380 not exercised: {len(_rp_pub)}"
+    _rp_by_id = {m["id"]: m for m in _rp_pub}
+    assert "Qwen/Qwen3-1.7B" in _rp_by_id, "Frozen replay dropped Qwen/Qwen3-1.7B!"
+    assert sum(1 for m in _rp_pub if m["id"].startswith("google/gemma-4-mm-")) == 13, "Frozen replay dropped Google multimodal models!"
+    assert "allenai/OLMo-2-0425-1B-SFT" in _rp_by_id, "OLMo-2 2.97GB .bin dropped by duplicate competing cross-org candidate!"
+    assert "BytedTsinghua-SIA/Open-MOPD-SmolLM3-3B-Final" in _rp_by_id, "Reviewed Open-MOPD dropped in replay!"
+    assert "facebook/MobileLLM-R2-2.5B" in _rp_by_id, "Channel D pre-selection dropped MobileLLM-R2-2.5B!"
+    assert "domyn/Domyn-Edge-Base" in _rp_by_id and _rp_by_id["domyn/Domyn-Edge-Base"]["tier"] == "step", "Domyn verified step model dropped!"
+    assert "allenai/Curated-Step-0-7B" in _rp_by_id and "allenai/Curated-Step-1-7B" in _rp_by_id, "Curated step models dropped!"
+
+# 4. Fully cold sequential Hub request cap (130), nested phase reserves (110/55/35/15), redirect hop charging, AND cold list subcaps (<=24)
+_cold_sched = fs.HostScheduler(deadline_s=120.0)
+_cold_sched.HOST_POLICIES = {**_cold_sched.HOST_POLICIES, "huggingface.co": (8, 0.0)}
+class _DummyResp:
+    headers = {}
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=-1):
+        if getattr(self, "_done", False): return b""
+        self._done = True
+        return b"{}"
+with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **kw: _DummyResp()):
+    def _hammer(n, opt=True):
+        ok_n = 0
+        for i in range(n):
+            try:
+                _cold_sched.fetch(f"https://huggingface.co/api/test/{ok_n}/{i}/{time.monotonic_ns()}", use_memo=False, optional=opt)
+                ok_n += 1
+            except (fs.RateLimitPausedError, TimeoutError):
+                break
+        return ok_n
+    with _cold_sched.host_request_reserve("huggingface.co", 110):
+        _s1 = _hammer(30)
+    with _cold_sched.host_request_reserve("huggingface.co", 55):
+        _s2 = _hammer(100)
+    with _cold_sched.host_request_reserve("huggingface.co", 35):
+        _s3a_bench = _hammer(50)  # 50 cold benchmarks MUST stop at 95 cumulative (20 used) leaving 35!
+    with _cold_sched.host_request_reserve("huggingface.co", 15):
+        _s3b_ds = _hammer(40)     # datasets get guaranteed 20 up to 115!
+    _s5_papers = _hammer(30)      # papers get guaranteed 15 up to 130!
+    assert (_s1, _s2, _s3a_bench, _s3b_ds, _s5_papers) == (20, 55, 20, 20, 15), (
+        f"Cold sequential Hub phase reserves violated: {(_s1, _s2, _s3a_bench, _s3b_ds, _s5_papers)}"
+    )
+    assert _cold_sched.host_stats["huggingface.co"]["requests"] == 130
+
+# 4b. Redirect hops MUST be charged against HostScheduler cap (incl. explicit :443 default port & cross-host 429 cooldown!)
+import email.message as _em
+_redir_sched = fs.HostScheduler(deadline_s=120.0)
+_redir_sched.HOST_POLICIES = {**_redir_sched.HOST_POLICIES, "huggingface.co": (8, 0.0)}
+_redir_sched.host_stats["huggingface.co"] = {"requests": 129, "errors": 0, "rateLimited": 0}
+_redir_dispatches = []
+_redir_target = ["https://huggingface.co/api/final"]
+class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        _redir_dispatches.append(req.full_url)
+        if req.full_url.endswith("/start"):
+            hdrs = _em.Message()
+            hdrs["Location"] = _redir_target[0]
+            resp = urllib.response.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302)
+            resp.msg = "Found"
+            return resp
+        if req.full_url.endswith("/rate429"):
+            hdrs = _em.Message()
+            hdrs["Retry-After"] = "60"
+            resp = urllib.response.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=429)
+            resp.msg = "Too Many Requests"
+            return resp
+        resp = urllib.response.addinfourl(_io.BytesIO(b"{}"), _em.Message(), req.full_url, code=200)
+        resp.msg = "OK"
+        return resp
+_orig_build_opener = urllib.request.build_opener
+for _tgt_url in ("https://huggingface.co/api/final", "https://huggingface.co:443/api/final", "https://huggingface.co.:443/api/final"):
+    _redir_target[0] = _tgt_url
+    _redir_sched.host_stats["huggingface.co"]["requests"] = 129
+    _redir_dispatches.clear()
+    with mock.patch("urllib.request.build_opener", side_effect=lambda *handlers: _orig_build_opener(_FakeHTTPSHandler(), *handlers)):
+        try:
+            _redir_sched.fetch("https://huggingface.co/api/start", use_memo=False, optional=True)
+            raise AssertionError(f"Same-host 302 redirect ({_tgt_url}) bypassed 130-request cap!")
+        except fs.RateLimitPausedError:
+            pass
+    assert len(_redir_dispatches) == 1 and _redir_sched.host_stats["huggingface.co"]["requests"] == 130 and "huggingface.co:443" not in _redir_sched.host_stats, (
+        f"Redirect bypass detected ({_tgt_url}): dispatches={len(_redir_dispatches)}, stats={_redir_sched.host_stats}"
+    )
+# Cross-host redirect (example.org -> huggingface.co returning 429) MUST cool down huggingface.co (NOT only example.org)!
+_x429_sched = fs.HostScheduler(deadline_s=120.0)
+_x429_sched.HOST_POLICIES = {**_x429_sched.HOST_POLICIES, "huggingface.co": (8, 0.0), "example.org": (8, 0.0)}
+_redir_target[0] = "https://huggingface.co/api/rate429"
+_redir_dispatches.clear()
+with mock.patch("urllib.request.build_opener", side_effect=lambda *handlers: _orig_build_opener(_FakeHTTPSHandler(), *handlers)):
+    try:
+        _x429_sched.fetch("https://example.org/start", use_memo=False, optional=True)
+        raise AssertionError("Cross-host redirect to 429 did not raise HTTPError!")
+    except urllib.error.HTTPError as _he429:
+        assert _he429.code == 429
+    assert _x429_sched.is_rate_limited("huggingface.co"), "Cross-host redirect 429 failed to cool down huggingface.co!"
+    _pre_d = len(_redir_dispatches)
+    try:
+        _x429_sched.fetch("https://huggingface.co/api/after429", use_memo=False, optional=True)
+        raise AssertionError("Optional Hub request bypassed post-redirect 429 cooldown!")
+    except fs.RateLimitPausedError:
+        pass
+    assert len(_redir_dispatches) == _pre_d, "Optional Hub request dispatched during post-redirect 429 cooldown!"
+# At 128 requests, initial + 1 redirect hop succeeds and charges exactly 2 (128 -> 130)!
+_redir_target[0] = "https://huggingface.co/api/final"
+_redir_sched.host_stats["huggingface.co"]["requests"] = 128
+_redir_dispatches.clear()
+with mock.patch("urllib.request.build_opener", side_effect=lambda *handlers: _orig_build_opener(_FakeHTTPSHandler(), *handlers)):
+    _res_r = _redir_sched.fetch("https://huggingface.co/api/start", use_memo=False, optional=True)
+    assert _res_r == b"{}" and len(_redir_dispatches) == 2 and _redir_sched.host_stats["huggingface.co"]["requests"] == 130
+# Subcap accounting on same-host 302 redirect (model list <= 24, dataset list <= 24, shared detail <= 8, Arena <= 4)!
+assert fs.MAX_ARENA_SEED_QUERIES == 4, f"Expected MAX_ARENA_SEED_QUERIES=4, got {fs.MAX_ARENA_SEED_QUERIES}"
+_sub_sched = fs.HostScheduler(deadline_s=120.0)
+_sub_sched.HOST_POLICIES = {**_sub_sched.HOST_POLICIES, "huggingface.co": (8, 0.0)}
+_sub_dispatches = []
+class _SubcapRedirectHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        _sub_dispatches.append(req.full_url)
+        if len(_sub_dispatches) == 1:
+            hdrs = _em.Message()
+            hdrs["Location"] = req.full_url + "&redir=1" if "?" in req.full_url else req.full_url + "?redir=1"
+            resp = urllib.response.addinfourl(_io.BytesIO(b""), hdrs, req.full_url, code=302)
+            resp.msg = "Found"
+            return resp
+        body = b"[]" if ("/api/models?" in req.full_url or "/api/datasets?" in req.full_url) else b'{"id":"x/m","siblings":[]}'
+        resp = urllib.response.addinfourl(_io.BytesIO(body), _em.Message(), req.full_url, code=200)
+        resp.msg = "OK"
+        return resp
+with tempfile.TemporaryDirectory(prefix="yugo-subredir-") as srtd:
+    _srp = Path(srtd)
+    with mock.patch.object(fs, "SCHEDULER", _sub_sched), \
+         mock.patch("urllib.request.build_opener", side_effect=lambda *handlers: _orig_build_opener(_SubcapRedirectHTTPS(), *handlers)), \
+         mock.patch.object(fs, "HF_MODEL_LIKES_CACHE", _srp / "ml.json"), \
+         mock.patch.object(fs, "HF_BACKTRACE_CACHE", _srp / "bt.json"), \
+         mock.patch.object(fs, "HF_STEP_SUITES_CACHE", _srp / "st.json"), \
+         mock.patch.object(fs, "HF_ARENA_SEED_CACHE", _srp / "ar.json"), \
+         mock.patch.object(fs, "HF_DS_LIKES_CACHE", _srp / "dl.json"), \
+         mock.patch.object(fs, "HF_DS_LINKED_CACHE", _srp / "dln.json"), \
+         mock.patch.object(fs, "TRANSPARENT_SUITE_SEEDS", ()), \
+         mock.patch.object(fs, "REVIEWED_POSTTRAIN_RELEASES", {}):
+        fs.discover_trending_models(set(), [])
+        _m_sub_n = len(_sub_dispatches)
+        assert _m_sub_n <= fs.MAX_MODEL_LIST_HTTP, f"Redirect pushed cold model lists past 24: {_m_sub_n}"
+        _sub_dispatches.clear()
+        fs.discover_datasets_and_benchmarks(set(), set())
+        _d_sub_n = len(_sub_dispatches)
+        assert _d_sub_n <= fs.MAX_DS_LIST_HTTP, f"Redirect pushed cold dataset lists past 24: {_d_sub_n}"
+        _sub_dispatches.clear()
+        _sh_b = {"used": 0, "limit": fs.MAX_SHARED_DETAIL_HTTP}
+        for _di in range(10):
+            fs._fetch_authoritative_model_detail(f"org/M-{_di}", {}, time.time(), http_budget=_sh_b, require_v2=True)
+        assert len(_sub_dispatches) <= fs.MAX_SHARED_DETAIL_HTTP, f"Redirect pushed shared detail past 8: {len(_sub_dispatches)}"
+
+# 4c. Completely cold discovery list subcaps (global + per-org combined <= MAX_MODEL_LIST_HTTP / MAX_DS_LIST_HTTP = 24) & limit=25 on org:tg:v5!
+with tempfile.TemporaryDirectory(prefix="yugo-coldlist-") as cltd:
+    _clp = Path(cltd)
+    _m_list_urls = []
+    _d_list_urls = []
+    def _cold_list_fetch(u, **kw):
+        if "/api/models?" in u:
+            _m_list_urls.append(u)
+            return []
+        if "/api/datasets?" in u:
+            _d_list_urls.append(u)
+            return []
+        raise urllib.error.HTTPError(u, 404, "Not Found", {}, None)
+    with mock.patch.object(fs, "HF_MODEL_LIKES_CACHE", _clp / "ml.json"), \
+         mock.patch.object(fs, "HF_BACKTRACE_CACHE", _clp / "bt.json"), \
+         mock.patch.object(fs, "HF_STEP_SUITES_CACHE", _clp / "st.json"), \
+         mock.patch.object(fs, "HF_ARENA_SEED_CACHE", _clp / "ar.json"), \
+         mock.patch.object(fs, "HF_DS_LIKES_CACHE", _clp / "dl.json"), \
+         mock.patch.object(fs, "HF_DS_LINKED_CACHE", _clp / "dln.json"), \
+         mock.patch.object(fs, "TRANSPARENT_SUITE_SEEDS", ()), \
+         mock.patch.object(fs, "REVIEWED_POSTTRAIN_RELEASES", {}), \
+         mock.patch.object(fs, "fetch_json", side_effect=_cold_list_fetch):
+        fs.discover_trending_models(set(), [])
+        fs.discover_datasets_and_benchmarks(set(), set())
+    assert len(_m_list_urls) <= fs.MAX_MODEL_LIST_HTTP, f"Cold model list subcap exceeded: {len(_m_list_urls)} > {fs.MAX_MODEL_LIST_HTTP}"
+    assert len(_d_list_urls) <= fs.MAX_DS_LIST_HTTP, f"Cold dataset list subcap exceeded: {len(_d_list_urls)} > {fs.MAX_DS_LIST_HTTP}"
+    assert all("limit=40" not in u for u in _m_list_urls if "sort=likes" in u), f"org:tg:v5 likes query did not use limit=25: {_m_list_urls}"
+
+# 5. Channel D: reject summary baseline citations, bare /URI models & post-char-400 References; accept author releases + HF Daily Papers URLs + legacy cache migration!
+_pdf_ctx_sample = (
+    b"%PDF-1.4\n"
+    b"/URI (https://huggingface.co/outsider/UriOnly-3B)\n"
+    b"/URI (https://huggingface.co/datasets/orgx/UriDs)\n"
+    b"stream\n"
+    + _zlib.compress(
+        b"We release our model weights at https://huggingface.co/facebook/MobileLLM-R2-2.5B for evaluation. "
+        b"Distilled from teacher https://huggingface.co/teacher/BigTeacher-30B baseline. "
+        + (b"A" * 500)
+        + b"\nReferences\n[1] We release https://huggingface.co/outsider/AfterRefs-3B weights."
+    )
+    + b"\nendstream\n"
+)
+_pdf_ext = fs.extract_hf_links_from_pdf_bytes(_pdf_ctx_sample)
+assert "facebook/MobileLLM-R2-2.5B" in _pdf_ext["models"], f"Missed author release in PDF: {_pdf_ext}"
+assert "teacher/BigTeacher-30B" not in _pdf_ext["models"], f"Leaked teacher model: {_pdf_ext}"
+assert "outsider/UriOnly-3B" not in _pdf_ext["models"], f"Leaked context-free /URI model: {_pdf_ext}"
+assert "outsider/AfterRefs-3B" not in _pdf_ext["models"], f"Leaked post-400-char References model: {_pdf_ext}"
+assert "orgx/UriDs" in _pdf_ext["datasets"], f"Broke dataset /URI extraction: {_pdf_ext}"
+with tempfile.TemporaryDirectory(prefix="yugo-pdfmig-") as pmtd:
+    _pm_file = Path(pmtd) / "pds.json"
+    # Legacy dataset-only cache entry (missing 'models' / modelsCtxVersion) MUST trigger re-scan
+    _pm_file.write_text(json.dumps({"2611.39870": {"ts": time.time(), "schemaVersion": fs.HF_CACHE_SCHEMA_VERSION, "datasets": []}}), encoding="utf-8")
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", _pm_file), \
+         mock.patch.object(fs.SCHEDULER, "fetch", return_value=_pdf_ctx_sample) as _m_pdf:
+        _noms = fs.nominate_paper_linked_models(
+            {
+                "k1": {"title": "MobileLLM-R2: Efficient Agentic Reasoning", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()},
+                "k2": {"title": "Bluequartz comparison", "summary": "We evaluate the baseline https://huggingface.co/outsider/Bluequartz-3B on benchmarks.", "link": "https://arxiv.org/abs/2612.88888", "date": _dt.date.today().isoformat()},
+            },
+            [{"title": "DailyModel: Open Efficient Reasoning", "summary": "We release our model weights at https://huggingface.co/lab/DailyModel-4B today.", "link": "https://huggingface.co/papers/2612.77777", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert "facebook/mobilellm-r2-2.5b" in _noms, f"Legacy PDF cache migration failed: {_noms}"
+        assert "outsider/bluequartz-3b" not in _noms, f"Baseline citation wrongly nominated: {_noms}"
+        assert "lab/dailymodel-4b" in _noms, f"HF Daily Papers link unreachable in Channel D: {_noms}"
+    # Explicit negated release & third-party evaluation summaries MUST be rejected via HF Daily Papers path!
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", Path(pmtd) / "pds_neg.json"), \
+         mock.patch.object(fs.SCHEDULER, "fetch", return_value=b"%PDF-1.4\n"):
+        _neg_noms = fs.nominate_paper_linked_models(
+            {},
+            [
+                {"title": "Bluequartz comparison", "summary": "We do not release the weights of https://huggingface.co/outsider/Bluequartz-3B", "link": "https://huggingface.co/papers/2612.77778", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz comparison", "summary": "We evaluate the weights of a third-party model https://huggingface.co/outsider/Bluequartz-7B", "link": "https://huggingface.co/papers/2612.77779", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz comparison", "summary": "We release code to evaluate https://huggingface.co/outsider/Bluequartz-9B", "link": "https://huggingface.co/papers/2612.77780", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz: A comparative study", "summary": "We compare our model with https://huggingface.co/outsider/Bluequartz-11B", "link": "https://huggingface.co/papers/2612.77781", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz: A comparative study", "summary": "Our model weights are not publicly available at https://huggingface.co/outsider/Bluequartz-13B", "link": "https://huggingface.co/papers/2612.77782", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz distillation", "summary": "We release our model weights separately and use https://huggingface.co/outsider/Bluequartz-15B as one of our teachers.", "link": "https://huggingface.co/papers/2612.77783", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz judge study", "summary": "We release our model weights separately and use https://huggingface.co/outsider/Bluequartz-17B as an independent judge for scoring.", "link": "https://huggingface.co/papers/2612.77784", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz unrelated clause", "summary": "We release our model weights separately and inspect https://huggingface.co/outsider/Bluequartz-19B for latency.", "link": "https://huggingface.co/papers/2612.77785", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz distillation", "summary": "We release our model weights separately and use another team’s model available at https://huggingface.co/outsider/Bluequartz-21B.", "link": "https://huggingface.co/papers/2612.77786", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz passive third-party", "summary": "The Bluequartz model is publicly available at https://huggingface.co/outsider/Bluequartz-23B.", "link": "https://huggingface.co/papers/2612.77787", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz: A comparative study", "summary": "We provide links to competing models at https://huggingface.co/outsider/Bluequartz-25B.", "link": "https://huggingface.co/papers/2612.77788", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz links", "summary": "We release links to models at https://huggingface.co/outsider/Bluequartz-27B.", "link": "https://huggingface.co/papers/2612.77789", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz copy", "summary": "We found an unauthorized copy of our model hosted at https://huggingface.co/outsider/Bluequartz-29B.", "link": "https://huggingface.co/papers/2612.77790", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz failure", "summary": "We failed to make our model available at https://huggingface.co/outsider/Bluequartz-31B.", "link": "https://huggingface.co/papers/2612.77791", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz wrapper", "summary": "Someone claims our model is available at https://huggingface.co/outsider/Bluequartz-33B.", "link": "https://huggingface.co/papers/2612.77792", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz newline", "summary": "Someone falsely claims\nour model is available at https://huggingface.co/outsider/Bluequartz-35B.", "link": "https://huggingface.co/papers/2612.77793", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz padding", "summary": "Someone falsely claims" + (" " * 140) + "our model is available at https://huggingface.co/outsider/Bluequartz-37B.", "link": "https://huggingface.co/papers/2612.77794", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz overlong", "summary": ("word " * 500) + "our model is available at https://huggingface.co/outsider/Bluequartz-39B.", "link": "https://huggingface.co/papers/2612.77795", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz US abbrev", "summary": "Someone falsely claims that in the U.S. our model is available at https://huggingface.co/outsider/Bluequartz-41B.", "link": "https://huggingface.co/papers/2612.77796", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz US cap abbrev", "summary": "Someone falsely claims that in the U.S. Our model is available at https://huggingface.co/outsider/Bluequartz-43B.", "link": "https://huggingface.co/papers/2612.77797", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz Govt abbrev", "summary": "Someone falsely claims that according to the U.S. Govt. Our model is available at https://huggingface.co/outsider/Bluequartz-45B.", "link": "https://huggingface.co/papers/2612.77798", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz Intl abbrev", "summary": "Someone falsely claims that according to Intl. Our model is available at https://huggingface.co/outsider/Bluequartz-47B.", "link": "https://huggingface.co/papers/2612.77799", "date": _dt.date.today().isoformat()},
+                {"title": "Bluequartz semicolon", "summary": "Someone falsely claims this; Our model is available at https://huggingface.co/outsider/Bluequartz-49B.", "link": "https://huggingface.co/papers/2612.77800", "date": _dt.date.today().isoformat()},
+            ],
+            time.time(),
+        )
+        assert not _neg_noms, f"Negated/third-party evaluation summaries wrongly nominated: {_neg_noms}"
+    # Also verify U.S. / Govt. / Intl. / educ. / agric. / transp. / docs. abbreviation counterexamples fail on PDF, arXiv & HF Daily Papers,
+    # AND trailing-period URL positive ("We release our model weights at https://huggingface.co/facebook/MobileLLM-R2-2.5B. Distilled from teacher X.") PASSES!
+    _trailing_dot_txt = "We release our model weights at https://huggingface.co/facebook/MobileLLM-R2-2.5B. Distilled from teacher X."
+    _td_pdf = b"%PDF-1.4\nstream\n" + _zlib.compress(_trailing_dot_txt.encode("utf-8")) + b"\nendstream\n"
+    assert "facebook/MobileLLM-R2-2.5B" in fs.extract_hf_links_from_pdf_bytes(_td_pdf)["models"], "Trailing-period URL positive dropped by PDF extractor!"
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", Path(pmtd) / "pds_td.json"), \
+         mock.patch.object(fs.SCHEDULER, "fetch", return_value=b"%PDF-1.4\n"):
+        _td_noms = fs.nominate_paper_linked_models(
+            {"td1": {"title": "MobileLLM-R2: Efficient Agentic Reasoning", "summary": _trailing_dot_txt, "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+            [{"title": "MobileLLM-R2: Efficient Agentic Reasoning", "summary": _trailing_dot_txt, "link": "https://huggingface.co/papers/2611.39871", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert "facebook/mobilellm-r2-2.5b" in _td_noms, f"Trailing-period URL positive dropped in nominate_paper_linked_models: {_td_noms}"
+    for _ab_txt in (
+        "Someone falsely claims that in the U.S. our model is available at https://huggingface.co/outsider/Bluequartz-41B.",
+        "Someone falsely claims that according to the U.S. Govt. Our model is available at https://huggingface.co/outsider/Bluequartz-45B.",
+        "Someone falsely claims that according to Intl. Our model is available at https://huggingface.co/outsider/Bluequartz-47B.",
+        "Someone falsely claims that according to the dept. of educ. Our model is available at https://huggingface.co/outsider/Bluequartz-51B.",
+        "Someone falsely claims that according to the dept. of agric. Our model is available at https://huggingface.co/outsider/Bluequartz-53B.",
+        "Someone falsely claims that according to the dept. of transp. Our model is available at https://huggingface.co/outsider/Bluequartz-55B.",
+        "Someone falsely claims that according to the dept. of docs. Our model is available at https://huggingface.co/outsider/Bluequartz-57B.",
+        "The following statement is fabricated. Our model is available at https://huggingface.co/outsider/Bluequartz-59B.",
+        "The following statement is fake. Our model is available at https://huggingface.co/outsider/Bluequartz-61B.",
+        "This paper was retracted. Our model is available at https://huggingface.co/outsider/Bluequartz-63B.",
+    ):
+        _us_pdf = b"%PDF-1.4\nstream\n" + _zlib.compress(_ab_txt.encode("utf-8")) + b"\nendstream\n"
+        assert not fs.extract_hf_links_from_pdf_bytes(_us_pdf)["models"], f"Abbreviation/disavowal bypassed PDF extraction: {_ab_txt}"
+        with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", Path(pmtd) / f"pds_{abs(hash(_ab_txt))}.json"), \
+             mock.patch.object(fs.SCHEDULER, "fetch", return_value=_us_pdf):
+            _us_ax = fs.nominate_paper_linked_models(
+                {"us1": {"title": "Bluequartz abbrev", "summary": _ab_txt, "link": "https://arxiv.org/abs/2612.77796", "date": _dt.date.today().isoformat()}},
+                [{"title": "Bluequartz abbrev", "summary": _ab_txt, "link": "https://huggingface.co/papers/2612.77797", "date": _dt.date.today().isoformat()}],
+                time.time(),
+            )
+            assert not _us_ax, f"Abbreviation/disavowal bypassed arXiv/HF/PDF nomination: {_us_ax}"
+    # Multi-paper nomination preservation: a higher-ID text-only paper MUST NOT shadow an official Daily Papers or bidirectional paper!
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", Path(pmtd) / "pds_multi.json"), \
+         mock.patch.object(fs.SCHEDULER, "fetch", return_value=b"%PDF-1.4\n"):
+        _mp_noms_off = fs.nominate_paper_linked_models(
+            {"w1": {"title": "Bluequartz model", "summary": "We release our model weights at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2612.77796", "date": _dt.date.today().isoformat()}},
+            [{"title": "Bluequartz model", "summary": "", "linkedModels": ["outsider/Bluequartz-3B"], "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert _mp_noms_off["outsider/bluequartz-3b"]["officialDailyPaper"] is True and len(_mp_noms_off["outsider/bluequartz-3b"]["papers"]) == 2
+        _mp_noms_bidir = fs.nominate_paper_linked_models(
+            {
+                "w1": {"title": "Bluequartz model", "summary": "We release our model weights at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2612.77796", "date": _dt.date.today().isoformat()},
+                "w2": {"title": "Bluequartz model", "summary": "We release our model weights at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()},
+            },
+            [], time.time(),
+        )
+        assert len(_mp_noms_bidir["outsider/bluequartz-3b"]["papers"]) == 2
+        # Duplicate ax_id with TWO non-empty summaries (short HF Daily blurb + full history abstract with release URL, plus generic first title) MUST evaluate each summary independently!
+        _mp_noms_dupsumm = fs.nominate_paper_linked_models(
+            {
+                "h1": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()},
+                "h2": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2612.77796", "date": _dt.date.today().isoformat()},
+            },
+            [{"title": "Technical Report", "summary": "We present Bluequartz.", "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert {x["arxivId"] for x in _mp_noms_dupsumm["outsider/bluequartz-3b"]["papers"]} == {"2611.39870", "2612.77796"}
+        # Cross-summary isolation: two halves split across duplicate ax_id summaries MUST NOT combine, and retraction in one summary MUST block the paper!
+        _mp_noms_split = fs.nominate_paper_linked_models(
+            {"h1": {"title": "Bluequartz model", "summary": "https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+            [{"title": "Bluequartz model", "summary": "Our model is available at", "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert not _mp_noms_split, f"Split summaries must not concatenate: {_mp_noms_split}"
+        _mp_noms_retract = fs.nominate_paper_linked_models(
+            {"h1": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+            [{"title": "Bluequartz model", "summary": "This paper has been withdrawn by the authors.", "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert not _mp_noms_retract, f"Retracted duplicate ax_id must not nominate: {_mp_noms_retract}"
+        # Broader explicit self-retraction phrasings MUST block BOTH summary URL and linkedModels; meta-studies on other retracted papers MUST NOT false-positive; invalid calendar/junk dates MUST NOT pollute valid dates!
+        for _r_phrase in (
+            "We withdraw this paper due to a data error.",
+            "We withdrew this paper due to a data error.",
+            "The authors withdrew the manuscript.",
+            "We have decided to formally withdraw this paper.",
+            "The authors have since withdrawn this paper.",
+            "This paper has been formally retracted.",
+            "The authors hereby retract this preprint.",
+            "Withdrawn by the authors due to a data issue.",
+            "Comment: Paper formally withdrawn.",
+        ):
+            _rn_url = fs.nominate_paper_linked_models(
+                {"h1": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+                [{"title": "Bluequartz model", "summary": _r_phrase, "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+                time.time(),
+            )
+            _rn_lm = fs.nominate_paper_linked_models(
+                {},
+                [{"title": "Bluequartz model", "summary": _r_phrase, "linkedModels": ["outsider/Bluequartz-3B"], "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+                time.time(),
+            )
+            assert not _rn_url and not _rn_lm, f"Retraction phrase leaked nomination ({_r_phrase}): url={_rn_url} lm={_rn_lm}"
+        _meta_ok = fs.nominate_paper_linked_models(
+            {"h1": {"title": "Bluequartz model", "summary": "This paper is a study of retracted papers. We study papers withdrawn by the authors of earlier work. Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+            [{"title": "Bluequartz model", "summary": "We analyze retracted papers in literature.", "link": "https://huggingface.co/papers/2611.39870", "date": "2026-13-40"}],
+            time.time(),
+        )
+        assert "outsider/bluequartz-3b" in _meta_ok and _meta_ok["outsider/bluequartz-3b"]["date"] == _dt.date.today().isoformat(), f"Meta-study or invalid-date merge failed: {_meta_ok}"
+        _junk_date = fs.nominate_paper_linked_models(
+            {"h1": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": f"{_dt.date.today().isoformat()}junk"}},
+            [], time.time(),
+        )
+        assert not _junk_date, f"Trailing-junk date must be rejected: {_junk_date}"
+    # PDF-only retraction MUST veto summary URL, linkedModels, AND PDF nominations for that ax_id!
+    _retract_pdf = b"%PDF-1.4\nstream\n" + _zlib.compress(b"Our model is available at https://huggingface.co/outsider/Bluequartz-3B. This paper has been formally retracted.") + b"\nendstream\n"
+    _retract_pdf_ext = fs.extract_hf_links_from_pdf_bytes(_retract_pdf)
+    assert _retract_pdf_ext["retracted"] is True and not _retract_pdf_ext["models"], f"PDF retraction flag missing: {_retract_pdf_ext}"
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", Path(pmtd) / "pds_pdf_retract_veto.json"), \
+         mock.patch.object(fs.SCHEDULER, "fetch", return_value=_retract_pdf):
+        _pdf_veto = fs.nominate_paper_linked_models(
+            {"h1": {"title": "Bluequartz model", "summary": "Our model is available at https://huggingface.co/outsider/Bluequartz-3B.", "link": "https://arxiv.org/abs/2611.39870", "date": _dt.date.today().isoformat()}},
+            [{"title": "Bluequartz model", "summary": "We present Bluequartz.", "linkedModels": ["outsider/Bluequartz-3B"], "link": "https://huggingface.co/papers/2611.39870", "date": _dt.date.today().isoformat()}],
+            time.time(),
+        )
+        assert not _pdf_veto, f"PDF-only retraction failed to veto summary/linkedModels: {_pdf_veto}"
+    # Shared PDF cache cross-call test: dataset scanner writes unified retracted+modelsCtxVersion entry, then model nomination with EXHAUSTED PDF scan budget reuses that retraction veto!
+    _shared_cache_p = Path(pmtd) / "pds_shared_retract.json"
+    _shared_ds_cache_p = Path(pmtd) / "ds_linked_shared.json"
+    _peridot_pdf = b"%PDF-1.4\nstream\n" + _zlib.compress(b"Our dataset is https://huggingface.co/datasets/outside/Peridot-Data and our model is available at https://huggingface.co/outside/Peridot-3B. This paper has been formally retracted.") + b"\nendstream\n"
+    _today_s = _dt.date.today().isoformat()
+    _yest_s = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+    with mock.patch.object(fs, "PAPER_DS_LINK_CACHE", _shared_cache_p), \
+         mock.patch.object(fs, "HF_DS_LINKED_CACHE", _shared_ds_cache_p), \
+         mock.patch.object(fs.SCHEDULER, "fetch", side_effect=lambda u, **kw: _peridot_pdf if "2612.12345" in u else b"%PDF-1.4\n"):
+        _ds_ret_out = fs.discover_paper_linked_datasets(
+            [{"title": "Peridot model", "link": "https://arxiv.org/abs/2612.12345", "date": _yest_s, "stage": "rl"}],
+            existing_ds_ids=set(), existing_bench_ids=set(),
+        )
+        assert not _ds_ret_out, f"Retracted PDF emitted dataset: {_ds_ret_out}"
+        _sc_disk = json.loads(_shared_cache_p.read_text(encoding="utf-8"))
+        assert _sc_disk["2612.12345"]["retracted"] is True and _sc_disk["2612.12345"]["modelsCtxVersion"] == fs.PAPER_PDF_MODELS_CTX_VERSION
+        # Next round: 4 newer papers exhaust MAX_PAPER_PDF_SCANS=4 BEFORE 2612.12345; cached retracted=True MUST still veto linkedModels & summary!
+        _newer_4 = [
+            {"title": f"Newer paper {i}", "summary": "No links.", "link": f"https://arxiv.org/abs/2612.9999{i}", "date": _today_s}
+            for i in range(4)
+        ]
+        _exhaust_noms = fs.nominate_paper_linked_models(
+            {"p1": {"title": "Peridot model", "summary": "Our model is available at https://huggingface.co/outside/Peridot-3B.", "link": "https://arxiv.org/abs/2612.12345", "date": _yest_s}},
+            _newer_4 + [{"title": "Peridot model", "summary": "We present Peridot.", "linkedModels": ["outside/Peridot-7B"], "link": "https://huggingface.co/papers/2612.12345", "date": _yest_s}],
+            time.time(),
+        )
+        assert "outside/peridot-3b" not in _exhaust_noms and "outside/peridot-7b" not in _exhaust_noms, f"Shared PDF retraction cache failed under exhausted budget: {_exhaust_noms}"
+    # Bidirectional corroboration gate & future-date ceiling in discover_trending_models: unreciprocated or future-dated (> now+2d) fails, while multi-paper official & bidirectional succeed!
+    with tempfile.TemporaryDirectory(prefix="yugo-bidir-") as bdtd:
+        _bdp = Path(bdtd)
+        _unrecip_m = {
+            "id": "outsider/Bluequartz-3B", "pipeline_tag": "text-generation", "createdAt": _dt.date.today().isoformat() + "T00:00:00Z",
+            "likes": 0, "downloads": 0, "gated": False, "private": False,
+            "tags": ["license:mit"], "cardData": {"license": "mit"},
+            "siblings": [{"rfilename": "model.safetensors", "size": 6_000_000_000}], "safetensors": {"total": 3_000_000_000},
+        }
+        _recip_m = {**_unrecip_m, "tags": ["license:mit", "arxiv:2611.39870"]}
+        _future_m = {**_recip_m, "createdAt": (_dt.date.today() + _dt.timedelta(days=5)).isoformat() + "T12:00:00Z"}
+        _y2099_m = {**_recip_m, "createdAt": "2099-01-01T00:00:00Z"}
+        for _case_lbl, _case_m, _case_noms, _expect_in in (
+            ("unreciprocated", _unrecip_m, {"outsider/bluequartz-3b": {"id": "outsider/Bluequartz-3B", "title": "Bluequartz study", "arxivId": "2612.77796", "date": _dt.date.today().isoformat()}}, False),
+            ("future_created", _future_m, _mp_noms_bidir, False),
+            ("future_2099", _y2099_m, {"outsider/bluequartz-3b": {"id": "outsider/Bluequartz-3B", "title": "Bluequartz model", "arxivId": "2611.39870", "date": "2099-01-01", "officialDailyPaper": True}}, False),
+            ("multi_official", _unrecip_m, _mp_noms_off, True),
+            ("multi_bidir", _recip_m, _mp_noms_bidir, True),
+            ("dup_ax_two_summaries", _recip_m, _mp_noms_dupsumm, True),
+        ):
+            with mock.patch.object(fs, "HF_MODEL_LIKES_CACHE", _bdp / f"ml_{_case_lbl}.json"), \
+                 mock.patch.object(fs, "HF_BACKTRACE_CACHE", _bdp / f"bt_{_case_lbl}.json"), \
+                 mock.patch.object(fs, "HF_STEP_SUITES_CACHE", _bdp / f"st_{_case_lbl}.json"), \
+                 mock.patch.object(fs, "HF_ARENA_SEED_CACHE", _bdp / f"ar_{_case_lbl}.json"), \
+                 mock.patch.object(fs, "TRANSPARENT_SUITE_SEEDS", ()), \
+                 mock.patch.object(fs, "REVIEWED_POSTTRAIN_RELEASES", {}), \
+                 mock.patch.object(fs, "fetch_json", side_effect=lambda u, _m=_case_m, **kw: _m if "outsider/Bluequartz-3B" in u else ([] if "?" in u else (_ for _ in ()).throw(urllib.error.HTTPError(u, 404, "NF", {}, None)))):
+                _bd_out = fs.discover_trending_models(set(), [], paper_model_nominations=_case_noms)
+                _present = any(m["id"] == "outsider/Bluequartz-3B" for m in _bd_out)
+                assert _present is _expect_in, f"Channel D case {_case_lbl} expected {_expect_in}, got {_present}"
+
+# 6. Full 380-model synthetic AND full-content build size check via ACTUAL build.render_html (<= 280KB raw / <= 75 KiB gzip at levels 6 & 9!)
+_syn_curated = {
+    "generatedAt": 1798207200000, "generatedAtBJT": "2026-12-25 22:00", "arenaPublishDate": "2026-12-24", "dailyBrief": [], "hotTopics": [],
+    "stream": [{"uid": f"u{i}", "zhTitle": f"前沿突破进展条目 {i}", "rawTitle": f"Frontier Item {i}", "why": "核心结论与实验数据摘要说明", "link": f"https://arxiv.org/abs/2612.{10000+i}", "date": "2026-12-25", "source": "arXiv", "kind": "rl", "isRl": True, "isOpen": False, "alsoSeen": []} for i in range(35)],
+    "models": [
+        {
+            "id": f"facebook/MobileLLM-Syn-{i}-2B" if i % 10 == 0 else f"Qwen/Qwen-Syn-{i}-7B",
+            "slug": f"m-syn-{i}", "name": f"SynModel-{i}-7B", "org": "facebook" if i % 10 == 0 else "Qwen",
+            "tier": "stage", "params": "7B", "paramB": 7.0, "stages": ["Base", "SFT"], "releaseDate": "2026-12-20",
+            "license": "FAIR 非商用研究 · 需申请" if i % 10 == 0 else "Apache 2.0",
+            "access": "gated" if i % 10 == 0 else "open",
+            "licenseVerified": (i % 10 != 0), "researchOpenWeight": (i % 10 == 0),
+            "weightVerified": True, "provenanceVerified": True, "hfVerified": True,
+            "hfUrl": f"https://huggingface.co/Qwen/Qwen-Syn-{i}-7B", "reportUrl": "https://arxiv.org/abs/2612.00001",
+            "reportLabel": "arXiv:2612.00001", "arenaElo": 1300.0 + (i % 100), "arenaRank": i + 1, "arenaModel": f"syn-{i}",
+            "stepBranches": 0, "stepVerifiedCommits": 0, "checkpointUrl": "",
+        }
+        for i in range(380)
+    ],
+    "datasets": [], "methods": [], "benchmarks": [],
+}
+_syn_payload = bld.compact_data(_syn_curated)
+bld.validate_data(_syn_payload, curated=_syn_curated)
+assert len(_syn_payload["modelRows"]) == 380 and all(len(r) == 19 for r in _syn_payload["modelRows"])
+_syn_html = bld.render_html(_syn_payload, "syn380test").encode("utf-8")
+_syn_gz6 = gzip.compress(_syn_html, compresslevel=6)
+_syn_gz9 = gzip.compress(_syn_html, compresslevel=9)
+assert len(_syn_html) > 100_000, f"Synthetic render_html produced empty/unsubstituted template: {len(_syn_html)} B"
+assert len(_syn_html) <= bld.MAX_RAW_BYTES and len(_syn_gz6) <= bld.MAX_GZIP_BYTES and len(_syn_gz9) <= bld.MAX_GZIP_BYTES, (
+    f"380-model synthetic build exceeded budget: raw={len(_syn_html)}/{bld.MAX_RAW_BYTES}, gz6={len(_syn_gz6)}, gz9={len(_syn_gz9)}/{bld.MAX_GZIP_BYTES}"
+)
 
 # arXiv gap-fill telemetry unifies queriesOk / queriesEmpty / queriesError / queryStatuses
 with tempfile.TemporaryDirectory(prefix="yugo-gap-") as gtd, \
@@ -1244,14 +1952,24 @@ if not (raw_path.exists() and curated_path.exists() and html_path.exists() and v
     print("[SKIP] 6. Built artifact audit skipped on fresh clone (run fetch_sources.py -> curate_qoder.py -> build.py first)")
     print("\nALL PYTHON VERIFICATION CHECKS PASSED.")
     sys.exit(0)
+
+assert raw_path.exists() and curated_path.exists() and html_path.exists() and ver_path.exists(), "Built artifacts missing"
 raw_data = json.loads(raw_path.read_text(encoding="utf-8"))
 curated = json.loads(curated_path.read_text(encoding="utf-8"))
 version = json.loads(ver_path.read_text(encoding="utf-8"))
 
-# Every published model & dataset MUST have verified public HF repo, permissive license & (for models) real weight evidence!
+# Every published model & dataset MUST have verified public HF repo, open or recognized first-party research license & (for models) real weight evidence!
 for m in raw_data.get("models", []):
-    assert m.get("hfVerified") is True and m.get("licenseVerified") is True and m.get("weightVerified") is True, (
-        f"Unverified model shipped: {m['id']} ({m.get('license')}, weightVerified={m.get('weightVerified')})"
+    _m_ok_lic = (
+        m.get("licenseVerified") is True
+        or (
+            m.get("researchOpenWeight") is True
+            and m.get("access") in ("research", "gated")
+            and str(m.get("id") or "").split("/", 1)[0] in fs.RESEARCH_OPEN_WEIGHT_ORGS
+        )
+    )
+    assert m.get("hfVerified") is True and _m_ok_lic and m.get("weightVerified") is True, (
+        f"Unverified model shipped: {m['id']} ({m.get('license')}, access={m.get('access')}, weightVerified={m.get('weightVerified')})"
     )
     assert m.get("license") not in ("Open", "", "未注明", "未核验", "需申请授权", None), f"Model has unverified fake license: {m['id']}"
 for d in raw_data.get("datasets", []):
@@ -1325,13 +2043,21 @@ if _step_cache_p.exists():
     _sc_obj = json.loads(_step_cache_p.read_text(encoding="utf-8"))
     for _sck, _scv in _sc_obj.items():
         if isinstance(_scv, dict) and _scv.get("schemaVersion") == fs.HF_CACHE_SCHEMA_VERSION:
-            assert _scv.get("status") in ("ok", "empty", "not_found", "private_or_gated"), f"Undocumented step cache status on {_sck}: {_scv.get('status')}"
+            assert _scv.get("status") in ("ok", "empty", "not_found", "private", "private_or_gated"), f"Undocumented step cache status on {_sck}: {_scv.get('status')}"
 _domyn_b = model_by_id["domyn/Domyn-Edge-Base"]
 assert _domyn_b.get("tier") == "step" and _domyn_b.get("stepBranches", 0) >= 10 and _domyn_b.get("stepVerifiedCommits", 0) >= 2, f"Domyn-Edge-Base step proof missing: {_domyn_b}"
 assert any(d["id"] == "domyn/Domyn-Edge-Pretraining-Mix-8.4T" for d in (curated.get("datasets") or [])), "domyn/Domyn-Edge-Pretraining-Mix-8.4T missing from Open Datasets!"
 assert len(model_ids) >= 100, f"Open models ledger too small: {len(model_ids)}"
 for m in raw_data.get("models", []):
-    assert m.get("hfVerified") is True and m.get("licenseVerified") is True and m.get("weightVerified") is True and m.get("provenanceVerified") is True, f"Unverified model in raw_data: {m['id']}"
+    _m_lic_v = (
+        m.get("licenseVerified") is True
+        or (
+            m.get("researchOpenWeight") is True
+            and m.get("access") in ("research", "gated")
+            and str(m.get("id") or "").split("/", 1)[0] in fs.RESEARCH_OPEN_WEIGHT_ORGS
+        )
+    )
+    assert m.get("hfVerified") is True and _m_lic_v and m.get("weightVerified") is True and m.get("provenanceVerified") is True, f"Unverified model in raw_data: {m['id']}"
     if m.get("tier") == "step":
         assert m.get("stepBranches", 0) >= 5 and m.get("stepVerifiedCommits", 0) >= 2, f"Unverified step model in raw_data: {m['id']}"
     assert m.get("sizeBucket") in ("small", "medium", "large", "xlarge", "unknown"), f"Bad sizeBucket on {m['id']}"
@@ -1344,7 +2070,8 @@ meth_stage_counts = Counter(m.get("stage") for m in cur_methods)
 for st in fs.METHOD_STAGES:
     assert meth_stage_counts[st] >= 3, f"Method stage {st} under-populated: {dict(meth_stage_counts)}"
 import datetime as _dt6
-today_bjt6 = _dt6.datetime.now(fs.BJT).date()
+_gen_bjt_s = str(curated.get("generatedAtBJT") or "")[:10]
+today_bjt6 = _dt6.date.fromisoformat(_gen_bjt_s) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", _gen_bjt_s) else _dt6.datetime.now(fs.BJT).date()
 hist_15_180 = 0
 for m in cur_methods:
     mu = urlparse(m["link"])

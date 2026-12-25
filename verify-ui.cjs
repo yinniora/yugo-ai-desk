@@ -9,6 +9,8 @@ const {
   LEDGER_TABS,
   resolveTheme,
   safeUrl,
+  decodeModelAccess,
+  matchesModelAccess,
   matchesModelSize,
   sortModels,
   matchesRecentWindow,
@@ -152,4 +154,24 @@ assert.equal(matchesSearchQuery('openai/gpt-oss-120b', '20b'), false);
 assert.equal(matchesSearchQuery('openai/gpt-oss-20b', '20b'), true);
 assert.equal(matchesSearchQuery('arxiv.org/abs/2612.24800 sage-evolve', '2612.24800'), true);
 
-console.log('[PASS] UI theme, URL safety, model size, 15d freshness/6m-3m-1m-15d windows, synonym search, 60% brief collapse, hot pager & 4-tab/#top route tests passed.');
+// Regression test (v3.6-r5): model access decoding (strict === 18 legacy guard; truncated/non-string/prototype/unknown never default to 'open') & access filter
+assert.equal(decodeModelAccess(Array(17).fill('x')), 'unknown');
+assert.equal(decodeModelAccess(Array(18).fill('x')), 'open');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'o']), 'open');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'r']), 'research');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'g']), 'gated');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'z']), 'unknown');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), ['o']]), 'unknown');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'constructor']), 'unknown');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), 'toString']), 'unknown');
+assert.equal(decodeModelAccess([...Array(18).fill('x'), null]), 'unknown');
+const accessModels = [
+  { id: 'Qwen/Qwen3-4B', access: 'open' },
+  { id: 'facebook/MobileLLM-R2-2.5B', access: 'gated' },
+  { id: 'google/gemma-4', access: 'research' },
+  { id: 'bad/truncated', access: 'unknown' },
+];
+assert.equal(accessModels.filter(m => matchesModelAccess(m, 'all')).length, 4);
+assert.deepEqual(accessModels.filter(m => matchesModelAccess(m, 'open')).map(m => m.id), ['Qwen/Qwen3-4B']);
+
+console.log('[PASS] UI theme, URL safety, model size/access, 15d freshness/6m-3m-1m-15d windows, synonym search, 60% brief collapse, hot pager & 4-tab/#top route tests passed.');
